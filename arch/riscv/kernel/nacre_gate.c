@@ -33,6 +33,22 @@
 #include <linux/mqueue.h>
 #include <uapi/linux/sched/types.h>
 
+#if defined(CONFIG_NACRE_M_FLUSH) && !defined(CONFIG_NACRE_M_TRAP)
+#error "CONFIG_NACRE_M_FLUSH requires CONFIG_NACRE_M_TRAP"
+#endif
+
+#ifdef CONFIG_NACRE_M_TRAP
+static __always_inline void nacre_m_gate_switch(void)
+{
+    unsigned long do_flush = 0;
+#ifdef CONFIG_NACRE_M_FLUSH
+    do_flush = 1;
+#endif
+    BUG_ON(sbi_ecall(NACRE_SBI_REGISTER_EXT, NACRE_M_GATE_SWITCH,
+                     do_flush, 0, 0, 0, 0, 0).error);
+}
+#endif
+
 _Static_assert(sizeof(kernel_siginfo_t) == 48 && offsetof(kernel_siginfo_t, si_code) == 8 &&
                offsetof(kernel_siginfo_t, si_pid) == 16 && offsetof(kernel_siginfo_t, si_uid) == 20 &&
                offsetof(kernel_siginfo_t, si_value) == 24, "Queued signal ABI drift");
@@ -483,6 +499,9 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
     /* AS renews the private-word authorization for a futex restart block. */
     handoff |= kind == __NR_restart_syscall && value;
     instrumentation_begin();
+#ifdef CONFIG_NACRE_M_TRAP
+    nacre_m_gate_switch();
+#endif
     if (handoff) {
         struct sbiret ret = sbi_ecall(NACRE_SBI_REGISTER_EXT, 20, task_pid_vnr(current), 0, 0, 0, 0, 0);
         if (ret.error) {
@@ -542,6 +561,9 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
             do_group_exit(SIGKILL);
         }
     }
+#ifdef CONFIG_NACRE_M_TRAP
+    nacre_m_gate_switch();
+#endif
     /* Ordinary returns restore AS-owned task metadata; END publishes M updates. */
     instrumentation_end();
 }

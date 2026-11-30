@@ -22,7 +22,10 @@
 #define PTP_ENOMEM SBI_ERR_NO_SHMEM
 
 /* The firmware's reserved PTP interval is fixed for this boot: [base, end). */
-static unsigned long pool_base, pool_end;
+unsigned long nacre_ptp_pool_base __read_mostly;
+unsigned long nacre_ptp_pool_end __read_mostly;
+EXPORT_SYMBOL(nacre_ptp_pool_base);
+EXPORT_SYMBOL(nacre_ptp_pool_end);
 
 static struct sbiret call(unsigned long fid, unsigned long root,
                           unsigned long b, unsigned long c, unsigned long d)
@@ -62,11 +65,11 @@ int nacre_mm_init(struct mm_struct *mm, bool fork)
 	       mm->context.nacre_cid ||
 	       !current->thread.nacre_cid || (csr_read(CSR_SATP) >> 60) != 8);
 	/* Query once on first NACRE construction, then reuse across mm lifetimes. */
-	if (!pool_base) {
-		pool_base = checked(PTP_POOL_BASE, 0, 0, 0, 0);
-		pool_end = checked(PTP_POOL_END, 0, 0, 0, 0);
-		BUG_ON(!pool_base || pool_end <= pool_base ||
-		       (pool_base | pool_end) & (PAGE_SIZE - 1));
+	if (!nacre_ptp_pool_base) {
+		nacre_ptp_pool_base = checked(PTP_POOL_BASE, 0, 0, 0, 0);
+		nacre_ptp_pool_end = checked(PTP_POOL_END, 0, 0, 0, 0);
+		BUG_ON(!nacre_ptp_pool_base || nacre_ptp_pool_end <= nacre_ptp_pool_base ||
+		       (nacre_ptp_pool_base | nacre_ptp_pool_end) & (PAGE_SIZE - 1));
 	}
 	/* Admit an independent empty root before any ELF/stack PTP allocation. */
 	if (current->thread.nacre_flag == NACRE_REQUESTED) {
@@ -97,19 +100,6 @@ void nacre_mm_discard(struct mm_struct *mm)
     nacre_shmem_run_cleanup(run);
 }
 
-/*
- * Classify locally without an SBI call or an mm argument in generic helpers.
- * This selects the service path; M still validates ownership and lifecycle.
- */
-bool nacre_ptp_contains(const void *ptr)
-{
-	unsigned long addr;
-	if (!pool_base)
-		return false;
-	addr = __pa(ptr);
-	return addr >= pool_base && addr < pool_end;
-}
-
 struct ptdesc *nacre_ptp_alloc(struct mm_struct *mm, unsigned int level)
 {
 	struct sbiret ret;
@@ -120,8 +110,8 @@ struct ptdesc *nacre_ptp_alloc(struct mm_struct *mm, unsigned int level)
 		return NULL;
 	if (ret.error)
 		panic("NACRE PTP allocation failed: %ld", ret.error);
-	BUG_ON((ret.value << PAGE_SHIFT) < pool_base ||
-	       (ret.value << PAGE_SHIFT) >= pool_end);
+	BUG_ON((ret.value << PAGE_SHIFT) < nacre_ptp_pool_base ||
+	       (ret.value << PAGE_SHIFT) >= nacre_ptp_pool_end);
 	ptdesc = page_ptdesc(pfn_to_page(ret.value));
 	BUG_ON(!PageReserved(ptdesc_page(ptdesc)) || ptdesc->pt_mm);
 	if (!(level ? pagetable_pmd_ctor(ptdesc) : pagetable_pte_ctor(ptdesc))) {

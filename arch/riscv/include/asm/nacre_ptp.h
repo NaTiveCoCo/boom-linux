@@ -3,6 +3,7 @@
 #define _ASM_RISCV_NACRE_PTP_H
 
 #include <linux/types.h>
+#include <asm/page.h>
 
 #define NACRE_PTP_FORK_BATCH 0x50
 #define NACRE_PTP_ZAP_BATCH  0x51
@@ -44,7 +45,18 @@ void nacre_mm_discard(struct mm_struct *mm);
 void nacre_root_retire(struct mm_struct *mm);
 unsigned long nacre_root_entry(struct mm_struct *mm, unsigned long addr);
 bool nacre_agent_slot(struct mm_struct *mm, unsigned long addr);
-bool nacre_ptp_contains(const void *ptr);
+extern unsigned long nacre_ptp_pool_base, nacre_ptp_pool_end;
+
+/* M still validates ownership and lifecycle on the service path. */
+static __always_inline bool nacre_ptp_contains(const void *ptr)
+{
+	unsigned long addr;
+
+	if (likely(!nacre_ptp_pool_base))
+		return false;
+	addr = __pa(ptr);
+	return unlikely(addr >= nacre_ptp_pool_base && addr < nacre_ptp_pool_end);
+}
 struct ptdesc *nacre_ptp_alloc(struct mm_struct *mm, unsigned int level);
 void nacre_ptp_dtor(struct ptdesc *ptdesc, unsigned long pfn,
 		    unsigned int level, const char *tag);

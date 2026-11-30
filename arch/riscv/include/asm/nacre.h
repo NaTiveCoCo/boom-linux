@@ -68,12 +68,24 @@ struct nacre_uaccess_string_read_desc {
 	(NACRE_AGENT_VA_BASE + NACRE_AGENT_VA_SLOT_SIZE)
 #define NACRE_SEMANTIC_MAX_PFNS	16UL
 
-static inline bool nacre_private_data_uaccess_active(void)
+static __always_inline bool nacre_private_data_uaccess_fast_active(void)
 {
 	/* Runtime I/O uses the NORMAL buffer through native uaccess only. */
 	return current->mm && current->mm->context.nacre_private &&
 	       !current->mm->context.nacre_prepared;
 }
+
+static __always_inline bool nacre_private_data_uaccess_active(void)
+{
+	return nacre_private_data_uaccess_fast_active();
+}
+
+unsigned long nacre_copy_from_user_slow(void *to, const void __user *from,
+				       unsigned long n, unsigned long caller_pc);
+unsigned long nacre_copy_to_user_slow(void __user *to, const void *from,
+				     unsigned long n, unsigned long caller_pc);
+unsigned long nacre_clear_user_slow(void __user *to, unsigned long n,
+				   unsigned long caller_pc);
 
 #ifdef CONFIG_MMU
 bool nacre_vma_is_vvar_abi_data(const struct vm_area_struct *vma);

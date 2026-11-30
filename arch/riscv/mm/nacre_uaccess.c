@@ -627,3 +627,55 @@ retry:
 }
 EXPORT_SYMBOL(nacre_private_data_clear_user);
 
+
+/* Keep service temporaries and register saves out of native usercopy. */
+noinline unsigned long nacre_copy_from_user_slow(void *to,
+		const void __user *from, unsigned long n, unsigned long caller_pc)
+{
+	unsigned long left;
+	int ret;
+
+	__enable_user_access();
+	ret = nacre_private_data_copy_from_user((unsigned long)to,
+			(unsigned long)from, n, caller_pc, &left);
+	__disable_user_access();
+	if (ret > 0)
+		return left;
+	if (ret < 0)
+		return n;
+	return __asm_copy_from_user(to, from, n);
+}
+EXPORT_SYMBOL(nacre_copy_from_user_slow);
+
+noinline unsigned long nacre_copy_to_user_slow(void __user *to,
+		const void *from, unsigned long n, unsigned long caller_pc)
+{
+	unsigned long left;
+	int ret;
+
+	__enable_user_access();
+	ret = nacre_private_data_copy_to_user((unsigned long)to,
+			(unsigned long)from, n, caller_pc, &left);
+	__disable_user_access();
+	if (ret > 0)
+		return left;
+	if (ret < 0)
+		return n;
+	return __asm_copy_to_user(to, from, n);
+}
+EXPORT_SYMBOL(nacre_copy_to_user_slow);
+
+noinline unsigned long nacre_clear_user_slow(void __user *to,
+		unsigned long n, unsigned long caller_pc)
+{
+	unsigned long left;
+	int ret = nacre_private_data_clear_user((unsigned long)to, n,
+					      caller_pc, &left);
+
+	if (ret > 0)
+		return left;
+	if (ret < 0)
+		return n;
+	return __clear_user(to, n);
+}
+EXPORT_SYMBOL(nacre_clear_user_slow);

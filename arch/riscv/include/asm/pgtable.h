@@ -13,7 +13,6 @@
 
 #ifdef NACRE
 #include <asm/nacre.h>
-#include <asm/nacre_ptp.h>
 #endif
 
 #ifndef CONFIG_MMU
@@ -136,6 +135,10 @@
 #else
 #include <asm/pgtable-32.h>
 #endif /* CONFIG_64BIT */
+
+#ifdef NACRE
+#include <asm/nacre_ptp.h>
+#endif
 
 #include <linux/page_table_check.h>
 

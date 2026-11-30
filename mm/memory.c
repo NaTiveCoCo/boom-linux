@@ -622,7 +622,8 @@ struct page *vm_normal_page(struct vm_area_struct *vma, unsigned long addr,
 {
 	unsigned long pfn = pte_pfn(pte);
 
-	if (unlikely(nacre_private_leaf_page(vma->vm_mm, vma, addr, pte, NULL)))
+	if (unlikely(pte_nacre(pte)) &&
+	    nacre_private_leaf_page(vma->vm_mm, vma, addr, pte, NULL))
 		return NULL;
 
 	if (IS_ENABLED(CONFIG_ARCH_HAS_PTE_SPECIAL)) {
@@ -1033,8 +1034,9 @@ copy_present_ptes(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma
 	if (unlikely(!page)) {
 		unsigned long nacre_pfn;
 
-		page = nacre_private_leaf_page(src_vma->vm_mm, src_vma,
-					      addr, pte, &nacre_pfn);
+		if (unlikely(pte_nacre(pte)))
+			page = nacre_private_leaf_page(src_vma->vm_mm, src_vma,
+						      addr, pte, &nacre_pfn);
 		if (!page)
 			goto copy_pte;
 	}
@@ -1818,8 +1820,9 @@ static inline int zap_present_ptes(struct mmu_gather *tlb,
 
 	page = vm_normal_page(vma, addr, ptent);
 	if (!page) {
-		page = nacre_private_leaf_page(mm, vma, addr, ptent,
-					      &nacre_pfn);
+		if (unlikely(pte_nacre(ptent)))
+			page = nacre_private_leaf_page(mm, vma, addr, ptent,
+						      &nacre_pfn);
 		if (page) {
 			folio = page_folio(page);
 			if (unlikely(!should_zap_folio(details, folio)))

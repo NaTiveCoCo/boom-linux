@@ -96,6 +96,10 @@ do {								\
 	unsigned long __nacre_value;				\
 	int __nacre_ret;					\
 								\
+	if (likely(!nacre_private_data_uaccess_fast_active())) { \
+		__get_user_asm(insn, (x), ptr, err); \
+		break; \
+	} \
 	__nacre_ret = nacre_private_data_get_user_read(		\
 		(unsigned long)(ptr), sizeof(*(ptr)),		\
 		&__nacre_value);					\
@@ -114,6 +118,10 @@ do {								\
 	unsigned long __nacre_value;				\
 	int __nacre_ret;					\
 								\
+	if (likely(!nacre_private_data_uaccess_fast_active())) { \
+		__get_user_8((x), ptr, err); \
+		break; \
+	} \
 	__nacre_ret = nacre_private_data_get_user_read(		\
 		(unsigned long)(ptr), sizeof(*(ptr)),		\
 		&__nacre_value);					\
@@ -279,6 +287,10 @@ do {								\
 do {									\
 	int __nacre_ret;							\
 									\
+	if (likely(!nacre_private_data_uaccess_fast_active())) { \
+		__put_user_nocheck((x), ptr, err); \
+		break; \
+	} \
 	__nacre_ret = nacre_private_data_put_user_write(			\
 		(unsigned long)(ptr), &(x), sizeof(*(ptr)));		\
 	if (__nacre_ret < 0)						\
@@ -367,19 +379,8 @@ raw_copy_from_user(void *to, const void __user *from, unsigned long n)
 	unsigned long ret;
 
 #ifdef NACRE
-	if (n && nacre_private_data_uaccess_active()) {
-		int nacre_ret;
-
-		__enable_user_access();
-		nacre_ret = nacre_private_data_copy_from_user((unsigned long)to,
-							    (unsigned long)from,
-							    n, _RET_IP_, &ret);
-		__disable_user_access();
-		if (nacre_ret > 0)
-			return ret;
-		if (nacre_ret < 0)
-			return n;
-	}
+	if (unlikely(nacre_private_data_uaccess_fast_active()) && n)
+		return nacre_copy_from_user_slow(to, from, n, _RET_IP_);
 #endif
 
 	ret = __asm_copy_from_user(to, from, n);
@@ -392,19 +393,8 @@ raw_copy_to_user(void __user *to, const void *from, unsigned long n)
 	unsigned long ret;
 
 #ifdef NACRE
-	if (n && nacre_private_data_uaccess_active()) {
-		int nacre_ret;
-
-		__enable_user_access();
-		nacre_ret = nacre_private_data_copy_to_user((unsigned long)to,
-							  (unsigned long)from,
-							  n, _RET_IP_, &ret);
-		__disable_user_access();
-		if (nacre_ret > 0)
-			return ret;
-		if (nacre_ret < 0)
-			return n;
-	}
+	if (unlikely(nacre_private_data_uaccess_fast_active()) && n)
+		return nacre_copy_to_user_slow(to, from, n, _RET_IP_);
 #endif
 
 	ret = __asm_copy_to_user(to, from, n);
@@ -428,16 +418,8 @@ unsigned long __must_check clear_user(void __user *to, unsigned long n)
 		return n;
 
 #ifdef NACRE
-	if (n && nacre_private_data_uaccess_active()) {
-		int nacre_ret;
-
-		nacre_ret = nacre_private_data_clear_user((unsigned long)to,
-							n, _RET_IP_, &ret);
-		if (nacre_ret > 0)
-			return ret;
-		if (nacre_ret < 0)
-			return n;
-	}
+	if (unlikely(nacre_private_data_uaccess_fast_active()) && n)
+		return nacre_clear_user_slow(to, n, _RET_IP_);
 #endif
 
 	ret = __clear_user(to, n);
