@@ -31,7 +31,11 @@ static LIST_HEAD(pools);
 static DEFINE_MUTEX(pool_lock);
 
 #ifdef CONFIG_NACRE_SW_BASELINE
+#ifdef CONFIG_NACRE_SW_POOL_1G
+#define SW_BUFFER_BASE 0x120002000UL
+#else
 #define SW_BUFFER_BASE 0x160002000UL
+#endif
 #define SW_BUFFER_PAGES 8190
 static DECLARE_BITMAP(sw_buffer_used, SW_BUFFER_PAGES);
 

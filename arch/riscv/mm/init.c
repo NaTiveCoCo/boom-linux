@@ -301,8 +301,13 @@ static void __init setup_bootmem(void)
 
 	memblock_enforce_memory_limit(memory_limit);
 #ifdef CONFIG_NACRE_SW_BASELINE
+#ifdef CONFIG_NACRE_SW_POOL_1G
+	if (!memblock_is_region_memory(0x120000000UL, 32UL << 20) ||
+	    memblock_reserve(0x120000000UL, 32UL << 20))
+#else
 	if (!memblock_is_region_memory(0x160000000UL, 32UL << 20) ||
 	    memblock_reserve(0x160000000UL, 32UL << 20))
+#endif
 		panic("SW baseline shared pool unavailable");
 #endif
 
