@@ -13,6 +13,8 @@
 #define NACRE_UACCESS_PRIVATE_COPY_KERNEL_ALIAS 0x24
 
 #define NACRE_SBI_REGISTER_EXT 0x084e4143
+#define NACRE_SW_SET_LINUX_GATE 0x60
+#define NACRE_SW_ENTER_ENCLAVE 0x61
 /* No input arguments; returns the fixed Agent ingress in sbiret.value. */
 #define NACRE_SBI_PREPARE 0
 #define NACRE_CSR_ASSTATUS 0x7c2
@@ -41,6 +43,7 @@
 
 #ifndef __ASSEMBLY__
 #include <linux/types.h>
+void nacre_gate_entry(void);
 void nacre_grant_switch(unsigned long fid);
 struct pt_regs;
 int nacre_futex_compare(u32 __user *address, u32 expected);

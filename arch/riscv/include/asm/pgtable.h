@@ -614,7 +614,13 @@ static inline void set_ptes(struct mm_struct *mm, unsigned long addr,
 	page_table_check_ptes_set(mm, ptep, pteval, nr);
 
 	for (;;) {
-		__set_pte_at(mm, addr, ptep, pteval);
+#ifdef CONFIG_NACRE_SW_BASELINE
+		if (nacre_mm_managed(mm) && !pte_none(READ_ONCE(*ptep))) {
+			__set_pte_at(mm, addr, ptep, pteval);
+			nacre_shadow_update(mm, addr, pte_val(pteval));
+		} else
+#endif
+			__set_pte_at(mm, addr, ptep, pteval);
 		if (--nr == 0)
 			break;
 		ptep++;
@@ -627,6 +633,13 @@ static inline void set_ptes(struct mm_struct *mm, unsigned long addr,
 static inline void pte_clear(struct mm_struct *mm,
 	unsigned long addr, pte_t *ptep)
 {
+#ifdef CONFIG_NACRE_SW_BASELINE
+	if (nacre_mm_managed(mm) && !pte_none(READ_ONCE(*ptep))) {
+		__set_pte_at(mm, addr, ptep, __pte(0));
+		nacre_shadow_update(mm, addr, 0);
+		return;
+	}
+#endif
 	__set_pte_at(mm, addr, ptep, __pte(0));
 }
 
@@ -647,6 +660,10 @@ static inline pte_t ptep_get_and_clear(struct mm_struct *mm,
 		pte = __pte(nacre_ptp_update(ptep, 0, 0));
 	else
 		pte = __pte(atomic_long_xchg((atomic_long_t *)ptep, 0));
+#ifdef CONFIG_NACRE_SW_BASELINE
+	if (nacre_mm_managed(mm) && !pte_none(pte))
+		nacre_shadow_update(mm, address, 0);
+#endif
 	page_table_check_pte_clear(mm, pte);
 
 	return pte;
@@ -657,6 +674,10 @@ static inline pte_t ptep_get_and_clear(struct mm_struct *mm,
 static inline pte_t ptep_modify_prot_start(struct vm_area_struct *vma,
                                           unsigned long addr, pte_t *ptep)
 {
+#ifdef CONFIG_NACRE_SW_BASELINE
+	if (nacre_mm_managed(vma->vm_mm))
+		return READ_ONCE(*ptep);
+#endif
 	if (nacre_ptp_contains(ptep))
 		return READ_ONCE(*ptep);
 	return ptep_get_and_clear(vma->vm_mm, addr, ptep);
@@ -678,6 +699,10 @@ static inline void ptep_set_wrprotect(struct mm_struct *mm,
 		return;
 	}
 	atomic_long_and(~(unsigned long)_PAGE_WRITE, (atomic_long_t *)ptep);
+#ifdef CONFIG_NACRE_SW_BASELINE
+	if (nacre_mm_managed(mm))
+		nacre_shadow_update(mm, address, pte_val(READ_ONCE(*ptep)));
+#endif
 }
 
 #define __HAVE_ARCH_PTEP_CLEAR_YOUNG_FLUSH

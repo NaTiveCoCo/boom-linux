@@ -44,6 +44,14 @@ nacre_register_enter:
 #ifndef CONFIG_NACRE_SW_BASELINE
 	csrs NACRE_CSR_ASSTATUS, t0
 #endif
+#ifdef CONFIG_NACRE_SW_BASELINE
+	mv t6, a7
+	li a6, NACRE_SW_ENTER_ENCLAVE
+	li a7, NACRE_SBI_REGISTER_EXT
+	ecall
+	unimp
+#else
 	sret
+#endif
 SYM_CODE_END(nacre_exec_handoff_asm)
 ASM_NOKPROBE(nacre_exec_handoff_asm)

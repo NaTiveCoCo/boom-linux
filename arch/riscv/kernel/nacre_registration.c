@@ -151,6 +151,19 @@ int nacre_exec_prepare(struct linux_binprm *bprm)
 	if (ret) { mmap_read_unlock(mm); return ret; }
 	/* PREPARE seals the initial context and the fixed public buffer. */
 	local_irq_save(flags);
+#ifdef CONFIG_NACRE_SW_BASELINE
+	{
+		static bool gate_registered;
+
+		if (!gate_registered) {
+			BUG_ON(sbi_ecall(NACRE_SBI_REGISTER_EXT,
+					 NACRE_SW_SET_LINUX_GATE,
+					 (unsigned long)nacre_gate_entry,
+					 0, 0, 0, 0, 0).error);
+			gate_registered = true;
+		}
+	}
+#endif
 	sbi_ret = sbi_ecall(NACRE_SBI_REGISTER_EXT, NACRE_SBI_PREPARE,
 			    0, 0, 0, 0, 0, 0);
 	if (sbi_ret.error || sbi_ret.value < NACRE_AGENT_VA_BASE ||

@@ -7,6 +7,7 @@
 #include <linux/mutex.h>
 #include <linux/sched.h>
 #include <linux/ptrace.h>
+#include <linux/bitmap.h>
 #include <asm/nacre_registration.h>
 #include <asm/sbi.h>
 #include <asm/nacre.h>
@@ -28,6 +29,44 @@ struct nacre_buffer {
 };
 static LIST_HEAD(pools);
 static DEFINE_MUTEX(pool_lock);
+
+#ifdef CONFIG_NACRE_SW_BASELINE
+#define SW_BUFFER_BASE 0x160002000UL
+#define SW_BUFFER_PAGES 8190
+static DECLARE_BITMAP(sw_buffer_used, SW_BUFFER_PAGES);
+
+/* The first two shared pages belong to the boot page tables. */
+static struct page *buffer_page_alloc(void)
+{
+    unsigned long index;
+    struct page *page = NULL;
+
+    mutex_lock(&pool_lock);
+    index = find_first_zero_bit(sw_buffer_used, SW_BUFFER_PAGES);
+    if (index < SW_BUFFER_PAGES) {
+        __set_bit(index, sw_buffer_used);
+        page = pfn_to_page((SW_BUFFER_BASE >> PAGE_SHIFT) + index);
+        BUG_ON(!PageReserved(page) || page_count(page) != 1);
+    }
+    mutex_unlock(&pool_lock);
+    return page;
+}
+
+/* Caller holds pool_lock. Reserved pages never enter the buddy allocator. */
+static void buffer_page_free_locked(struct page *page)
+{
+    unsigned long pfn = page_to_pfn(page);
+    unsigned long base = SW_BUFFER_BASE >> PAGE_SHIFT;
+
+    BUG_ON(pfn < base || pfn - base >= SW_BUFFER_PAGES ||
+           !test_bit(pfn - base, sw_buffer_used) || page_count(page) != 1);
+    clear_highpage(page);
+    __clear_bit(pfn - base, sw_buffer_used);
+}
+#else
+static struct page *buffer_page_alloc(void) { return alloc_page(GFP_KERNEL); }
+static void buffer_page_free_locked(struct page *page) { __free_page(page); }
+#endif
 
 static struct buffer_pool *pool_get(unsigned long cid)
 {
@@ -62,7 +101,7 @@ static void buffer_close(struct vm_area_struct *vma)
     if (!--pool->users) {
         list_for_each_entry_safe(page, next, &pool->free, lru) {
             list_del(&page->lru);
-            __free_page(page);
+            buffer_page_free_locked(page);
         }
         list_del(&pool->link);
         kfree(pool);
@@ -121,13 +160,24 @@ static void buffer_claim(struct vm_area_struct *vma, unsigned long count)
             list_del_init(&page->lru);
         }
         mutex_unlock(&pool_lock);
-        if (!page) page = alloc_page(GFP_KERNEL);
+        if (!page) page = buffer_page_alloc();
         if (!page) break;
         clear_highpage(page);
         if (vm_insert_page(vma, vma->vm_start + buffer->count * PAGE_SIZE, page)) {
-            __free_page(page);
+            mutex_lock(&pool_lock);
+            buffer_page_free_locked(page);
+            mutex_unlock(&pool_lock);
             break;
         }
+#ifdef CONFIG_NACRE_SW_BASELINE
+        {
+            unsigned long addr = vma->vm_start + buffer->count * PAGE_SIZE;
+            struct sbiret ret = sbi_ecall(NACRE_SBI_REGISTER_EXT, 0x64,
+                    __pa(vma->vm_mm->pgd), addr, page_to_phys(page),
+                    pte_val(mk_pte(page, vma->vm_page_prot)), 0, 0);
+            BUG_ON(ret.error);
+        }
+#endif
         buffer->pages[buffer->count++] = page;
     }
 }
@@ -158,6 +208,10 @@ static int buffer_prepare(struct task_struct *child, unsigned long *address, uns
     vma = find_vma(mm, base);
     BUG_ON(!vma || vma->vm_start != base || vma->vm_end != base + size || vma->vm_ops);
     vma->vm_page_prot = PAGE_SHARED;
+#ifdef CONFIG_NACRE_SW_BASELINE
+    /* The resident buffer is written with page faults disabled. */
+    vma->vm_page_prot = __pgprot(pgprot_val(vma->vm_page_prot) | _PAGE_DIRTY);
+#endif
     vma->vm_ops = &buffer_ops;
     vma->vm_private_data = buffer;
     /* Dedicated non-anonymous backing; fork copies only this VA window. */

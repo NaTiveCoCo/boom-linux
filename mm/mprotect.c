@@ -671,12 +671,14 @@ mprotect_fixup(struct vma_iterator *vmi, struct mmu_gather *tlb,
 		newflags &= ~VM_ACCOUNT;
 	}
 
+#ifndef CONFIG_NACRE_SW_BASELINE
 	if (nacre_mm_private(mm) && !(newflags & VM_ACCESS_FLAGS)) {
 		error = nacre_protnone_reserve(mm, start, end);
 		if (error)
 			goto fail;
 		semantic_reserved = true;
 	}
+#endif
 
 	vma = vma_modify_flags(vmi, *pprev, vma, start, end, newflags);
 	if (IS_ERR(vma)) {

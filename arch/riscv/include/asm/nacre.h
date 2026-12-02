@@ -70,9 +70,13 @@ struct nacre_uaccess_string_read_desc {
 
 static __always_inline bool nacre_private_data_uaccess_fast_active(void)
 {
+#ifdef CONFIG_NACRE_SW_BASELINE
+	return false;
+#else
 	/* Runtime I/O uses the NORMAL buffer through native uaccess only. */
 	return current->mm && current->mm->context.nacre_private &&
 	       !current->mm->context.nacre_prepared;
+#endif
 }
 
 static __always_inline bool nacre_private_data_uaccess_active(void)

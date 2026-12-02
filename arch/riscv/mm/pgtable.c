@@ -13,7 +13,7 @@ int ptep_set_access_flags(struct vm_area_struct *vma,
 		 : : : : svvptc);
 
 	if (!pte_same(ptep_get(ptep), entry))
-		__set_pte_at(vma->vm_mm, address, ptep, entry);
+		set_ptes(vma->vm_mm, address, ptep, entry, 1);
 	/*
 	 * update_mmu_cache will unconditionally execute, handling both
 	 * the case that the PTE changed and the spurious fault case.
@@ -22,7 +22,7 @@ int ptep_set_access_flags(struct vm_area_struct *vma,
 
 svvptc:
 	if (!pte_same(ptep_get(ptep), entry)) {
-		__set_pte_at(vma->vm_mm, address, ptep, entry);
+		set_ptes(vma->vm_mm, address, ptep, entry, 1);
 		/* Here only not svadu is impacted */
 		flush_tlb_page(vma, address);
 		return true;
@@ -39,6 +39,14 @@ int ptep_test_and_clear_young(struct vm_area_struct *vma,
 		return nacre_ptp_update(ptep, 0, 2);
 	if (!pte_young(ptep_get(ptep)))
 		return 0;
+#ifdef CONFIG_NACRE_SW_BASELINE
+	if (nacre_mm_managed(vma->vm_mm)) {
+		int young = test_and_clear_bit(_PAGE_ACCESSED_OFFSET, &pte_val(*ptep));
+		if (young)
+			nacre_shadow_update(vma->vm_mm, address, pte_val(ptep_get(ptep)));
+		return young;
+	}
+#endif
 	return test_and_clear_bit(_PAGE_ACCESSED_OFFSET, &pte_val(*ptep));
 }
 EXPORT_SYMBOL_GPL(ptep_test_and_clear_young);

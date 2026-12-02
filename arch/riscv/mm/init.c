@@ -300,6 +300,11 @@ static void __init setup_bootmem(void)
 		vmlinux_start = __pa_symbol(&_start);
 
 	memblock_enforce_memory_limit(memory_limit);
+#ifdef CONFIG_NACRE_SW_BASELINE
+	if (!memblock_is_region_memory(0x160000000UL, 32UL << 20) ||
+	    memblock_reserve(0x160000000UL, 32UL << 20))
+		panic("SW baseline shared pool unavailable");
+#endif
 
 	/*
 	 * Make sure we align the reservation on PMD_SIZE since we will

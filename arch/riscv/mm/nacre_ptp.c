@@ -42,6 +42,19 @@ static unsigned long checked(unsigned long fid, unsigned long root,
 	return ret.value;
 }
 
+#ifdef CONFIG_NACRE_SW_BASELINE
+void nacre_shadow_update(struct mm_struct *mm, unsigned long addr, unsigned long value)
+{
+	checked(NACRE_SW_SHADOW_UPDATE, __pa(mm->pgd), addr, value, 0);
+}
+
+void nacre_shadow_fork(struct mm_struct *src, struct mm_struct *dst,
+		       unsigned long addr, unsigned long value)
+{
+	checked(NACRE_SW_SHADOW_FORK_VA, __pa(src->pgd), __pa(dst->pgd), addr, value);
+}
+#endif
+
 bool nacre_mm_private(struct mm_struct *mm)
 {
 	return mm && mm->context.nacre_private;
@@ -64,6 +77,7 @@ int nacre_mm_init(struct mm_struct *mm, bool fork)
 	BUG_ON((current->thread.nacre_flag != NACRE_REQUESTED && current->thread.nacre_flag != NACRE_HANDOFF) || mm == current->mm ||
 	       mm->context.nacre_cid ||
 	       !current->thread.nacre_cid || (csr_read(CSR_SATP) >> 60) != 8);
+#ifndef CONFIG_NACRE_SW_BASELINE
 	/* Query once on first NACRE construction, then reuse across mm lifetimes. */
 	if (!nacre_ptp_pool_base) {
 		nacre_ptp_pool_base = checked(PTP_POOL_BASE, 0, 0, 0, 0);
@@ -71,6 +85,7 @@ int nacre_mm_init(struct mm_struct *mm, bool fork)
 		BUG_ON(!nacre_ptp_pool_base || nacre_ptp_pool_end <= nacre_ptp_pool_base ||
 		       (nacre_ptp_pool_base | nacre_ptp_pool_end) & (PAGE_SIZE - 1));
 	}
+#endif
 	/* Admit an independent empty root before any ELF/stack PTP allocation. */
 	if (current->thread.nacre_flag == NACRE_REQUESTED) {
 		struct sbiret ret = sbi_ecall(NACRE_SBI_REGISTER_EXT,
@@ -295,5 +310,9 @@ unsigned long nacre_root_entry(struct mm_struct *mm, unsigned long addr)
 {
 	BUG_ON(!nacre_mm_managed(mm) || !mm->context.nacre_prepared ||
 	       pgtable_l4_enabled || pgtable_l5_enabled || addr >= (1UL << 38));
+#ifdef CONFIG_NACRE_SW_BASELINE
+	return pgd_val(READ_ONCE(*pgd_offset(mm, addr)));
+#else
 	return checked(ROOT_READ, __pa(mm->pgd), addr >> 30, 0, 0);
+#endif
 }

@@ -82,6 +82,14 @@ extern unsigned long elf_hwcap;
 
 #define COMPAT_ELF_PLATFORM	(NULL)
 
+/* SW-Baseline keeps the signal trampoline but does not expose Linux VVAR. */
+#ifdef CONFIG_NACRE_SW_BASELINE
+#define NACRE_VDSO_AUX \
+	(current->mm->context.nacre_cid ? 0UL : (unsigned long)current->mm->context.vdso)
+#else
+#define NACRE_VDSO_AUX ((unsigned long)current->mm->context.vdso)
+#endif
+
 #define ARCH_DLINFO						\
 do {								\
 	/*							\
@@ -91,7 +99,7 @@ do {								\
 	 * COMPAT ELFCLASS32.					\
 	 */							\
 	NEW_AUX_ENT(AT_SYSINFO_EHDR,				\
-		(elf_addr_t)(ulong)current->mm->context.vdso);	\
+		(elf_addr_t)NACRE_VDSO_AUX);			\
 	NEW_AUX_ENT(AT_L1I_CACHESIZE,				\
 		get_cache_size(1, CACHE_TYPE_INST));		\
 	NEW_AUX_ENT(AT_L1I_CACHEGEOMETRY,			\

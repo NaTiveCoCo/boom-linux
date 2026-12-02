@@ -8,6 +8,12 @@
 #define NACRE_PTP_FORK_BATCH 0x50
 #define NACRE_PTP_ZAP_BATCH  0x51
 #define NACRE_PTP_BATCH_MAX  64
+#ifdef CONFIG_NACRE_SW_BASELINE
+#define NACRE_SW_SHADOW_UPDATE 0x65
+#define NACRE_SW_SHADOW_FORK_VA 0x66
+void nacre_shadow_update(struct mm_struct *mm, unsigned long addr, unsigned long value);
+void nacre_shadow_fork(struct mm_struct *src, struct mm_struct *dst, unsigned long addr, unsigned long value);
+#endif
 
 struct nacre_ptp_fork_batch {
 	unsigned long count;
@@ -35,7 +41,7 @@ int nacre_private_prepare(struct mm_struct *mm);
 int nacre_protnone_reserve(struct mm_struct *mm, unsigned long start, unsigned long end);
 void nacre_protnone_finish(struct mm_struct *mm, unsigned long start,
 			   unsigned long end, bool abort);
-void nacre_private_claim(struct mm_struct *mm, void *slot, unsigned long value,
+void nacre_private_claim(struct mm_struct *mm, unsigned long addr, void *slot, unsigned long value,
                          unsigned long source, unsigned long op);
 
 bool nacre_mm_private(struct mm_struct *mm);
@@ -50,12 +56,16 @@ extern unsigned long nacre_ptp_pool_base, nacre_ptp_pool_end;
 /* M still validates ownership and lifecycle on the service path. */
 static __always_inline bool nacre_ptp_contains(const void *ptr)
 {
+#ifdef CONFIG_NACRE_SW_BASELINE
+	return false;
+#else
 	unsigned long addr;
 
 	if (likely(!nacre_ptp_pool_base))
 		return false;
 	addr = __pa(ptr);
 	return unlikely(addr >= nacre_ptp_pool_base && addr < nacre_ptp_pool_end);
+#endif
 }
 struct ptdesc *nacre_ptp_alloc(struct mm_struct *mm, unsigned int level);
 void nacre_ptp_dtor(struct ptdesc *ptdesc, unsigned long pfn,

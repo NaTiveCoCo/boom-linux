@@ -56,9 +56,21 @@ SYM_FUNC_START(nacre_unregister_asm)
 #endif
 	.globl nacre_unregister_enter
 nacre_unregister_enter:
+#ifdef CONFIG_NACRE_SW_BASELINE
+	mv t6, a7
+	li a6, NACRE_SW_ENTER_ENCLAVE
+	li a7, NACRE_SBI_REGISTER_EXT
+	ecall
+#else
 	sret
+#endif
 	.globl nacre_unregister_return
 nacre_unregister_return:
+#ifdef CONFIG_NACRE_SW_BASELINE
+	beqz a0, 1f
+	unimp
+1:
+#endif
 	/* Interrupts remain disabled until task fields have been cleared in C. */
 	ld t0, 128(sp)
 	csrw CSR_EPC, t0

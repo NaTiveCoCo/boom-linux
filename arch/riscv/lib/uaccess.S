@@ -110,6 +110,7 @@ SYM_FUNC_START(fallback_scalar_usercopy)
 	j	.Lbyte_copy_tail
 
 .Lshift_copy:
+#ifndef CONFIG_NACRE_SW_BASELINE
 	/* A byte Grant requires exact accesses at both source edges. */
 	li t1, TASK_THREAD_NACRE_GRANT_ACTIVE
 	add t1, tp, t1
@@ -154,6 +155,7 @@ SYM_FUNC_START(fallback_scalar_usercopy)
 	j .Lbyte_copy_tail
 
 .Lshift_copy_unrestricted:
+#endif
 
 	/*
 	 * Word copy with shifting.

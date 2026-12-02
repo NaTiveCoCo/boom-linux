@@ -16,6 +16,8 @@
 #include <asm/vdso.h>
 #include <asm/nacre.h>
 #include <asm/nacre_ptp.h>
+#include <asm/nacre_registration.h>
+#include <asm/sbi.h>
 #include <asm/tlbflush.h>
 #include <linux/time_namespace.h>
 #include <vdso/datapage.h>
@@ -220,8 +222,28 @@ int nacre_adopt_vdso_text(struct vm_area_struct *vma)
 
 	nacre_vdso_log_pte_slots(mm, vma->vm_start, nr_pages, "before-sbi");
 
+#ifdef CONFIG_NACRE_SW_BASELINE
+	for (unsigned long i = 0; i < nr_pages; i++) {
+		unsigned long addr = vma->vm_start + i * PAGE_SIZE;
+		spinlock_t *ptl;
+		pte_t *ptep = get_locked_pte(mm, addr, &ptl);
+		pte_t pte = pte_mkspecial(mk_pte(info->cm->pages[i], vma->vm_page_prot));
+		struct sbiret result;
+
+		BUG_ON(!ptep);
+		WRITE_ONCE(*ptep, pte);
+		result = sbi_ecall(NACRE_SBI_REGISTER_EXT, 15, __pa(mm->pgd),
+				   addr, page_to_phys(info->cm->pages[i]), pte_val(pte), 0, 0);
+		pte_unmap_unlock(ptep, ptl);
+		if (result.error) {
+			ret = -EIO;
+			break;
+		}
+	}
+#else
 	ret = nacre_adopt_vdso_sbi(__pa(mm->pgd), vma->vm_start, nr_pages,
 				  __pa(source_pfns));
+#endif
 	nacre_debug("[NACRE][vdso-adopt] sbi-return pid=%d comm=%s mm=%px root=%lx ret=%d\n",
 		   current->pid, current->comm, mm, __pa(mm->pgd), ret);
 	nacre_vdso_log_pte_slots(mm, vma->vm_start, nr_pages, "after-sbi");

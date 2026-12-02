@@ -16,11 +16,13 @@
 #include <asm/csr.h>
 #ifdef NACRE
 #include <asm/nacre_registration.h>
+#ifndef CONFIG_NACRE_SW_BASELINE
 /* prepare_task_switch runs before switch_mm_irqs_off changes the SATP root. */
 #define prepare_arch_switch(next) do { \
     if (unlikely(current->thread.nacre_grant_active)) \
         nacre_grant_switch(NACRE_GRANT_SAVE); \
 } while (0)
+#endif
 #endif
 
 #ifdef CONFIG_FPU
@@ -103,7 +105,7 @@ static inline bool switch_to_should_flush_icache(struct task_struct *task)
 /* Resumed current and SATP already belong to next; rq IRQs remain disabled. */
 static inline void nacre_grant_switch_in(void)
 {
-#ifdef NACRE
+#if defined(NACRE) && !defined(CONFIG_NACRE_SW_BASELINE)
     if (unlikely(current->thread.nacre_grant_active))
         nacre_grant_switch(NACRE_GRANT_RESTORE);
 #endif

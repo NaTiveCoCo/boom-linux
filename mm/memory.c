@@ -197,7 +197,7 @@ static void free_pte_range(struct mmu_gather *tlb, pmd_t *pmd,
 {
 	pgtable_t token = pmd_pgtable(*pmd);
 
-	if (nacre_mm_managed(tlb->mm))
+	if (nacre_mm_managed(tlb->mm) && !IS_ENABLED(CONFIG_NACRE_SW_BASELINE))
 		nacre_ptp_unlink(tlb->mm, pmd, page_to_pfn(token));
 	else
 		pmd_clear(pmd);
@@ -234,7 +234,7 @@ static inline void free_pmd_range(struct mmu_gather *tlb, pud_t *pud,
 		return;
 
 	pmd = pmd_offset(pud, start);
-	if (nacre_mm_managed(tlb->mm))
+	if (nacre_mm_managed(tlb->mm) && !IS_ENABLED(CONFIG_NACRE_SW_BASELINE))
 		nacre_ptp_unlink(tlb->mm, pgd_offset(tlb->mm, start), virt_to_pfn(pmd));
 	else
 		pud_clear(pud);
@@ -1001,6 +1001,18 @@ static __always_inline void __copy_present_ptes(struct vm_area_struct *dst_vma,
 	if (!userfaultfd_wp(dst_vma))
 		pte = pte_clear_uffd_wp(pte);
 
+#ifdef CONFIG_NACRE_SW_BASELINE
+	if (nacre_mm_managed(dst_vma->vm_mm)) {
+		for (int i = 0; i < nr; i++) {
+			pte_t child = __pte(pte_val(pte) + ((unsigned long)i << _PAGE_PFN_SHIFT));
+			page_table_check_ptes_set(dst_vma->vm_mm, dst_pte + i, child, 1);
+			__set_pte_at(dst_vma->vm_mm, addr + i * PAGE_SIZE, dst_pte + i, child);
+			nacre_shadow_fork(src_mm, dst_vma->vm_mm, addr + i * PAGE_SIZE,
+					  pte_val(child));
+		}
+		return;
+	}
+#endif
 	/* Batch operations require hardware V; pte_present() includes PROT_NONE. */
 	if (nacre_batch && nr == 1 && (pte_val(pte) & _PAGE_PRESENT) && pte_nacre(pte) &&
 	    !pte_special(pte) && !pte_protnone(pte)) {
@@ -3820,11 +3832,11 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 			folio_add_lru_vma(new_folio, vma);
 			BUG_ON(unshare && pte_write(entry));
 			if (pte_nacre(vmf->orig_pte))
-				nacre_private_claim(mm, vmf->pte, pte_val(entry),
+				nacre_private_claim(mm, vmf->address, vmf->pte, pte_val(entry),
 						    pte_val(vmf->orig_pte), NACRE_LEAF_COW_REPLACE);
 			else {
 				BUG_ON(PageNacre(vmf->page));
-				nacre_private_claim(mm, vmf->pte, pte_val(entry),
+				nacre_private_claim(mm, vmf->address, vmf->pte, pte_val(entry),
 						    page_to_phys(vmf->page), NACRE_LEAF_COPY);
 			}
 			/*
@@ -3847,7 +3859,7 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 			folio_add_lru_vma(new_folio, vma);
 			BUG_ON(unshare && pte_write(entry));
 			if (nacre_new_private)
-				nacre_private_claim(mm, vmf->pte, pte_val(entry),
+				nacre_private_claim(mm, vmf->address, vmf->pte, pte_val(entry),
 						    pfn_is_zero ? 0 : page_to_phys(vmf->page),
 						    pfn_is_zero ? 1 : 2);
 			else
@@ -5305,7 +5317,7 @@ setpte:
 		entry = pte_mkuffd_wp(entry);
 	if (unlikely(nacre_fresh_zero_leaf)) {
 		page_table_check_ptes_set(vma->vm_mm, vmf->pte, entry, 1);
-		nacre_private_claim(vma->vm_mm, vmf->pte, pte_val(entry), 0, 1);
+		nacre_private_claim(vma->vm_mm, addr, vmf->pte, pte_val(entry), 0, 1);
 	} else {
 		set_ptes(vma->vm_mm, addr, vmf->pte, entry, nr_pages);
 	}
@@ -5518,7 +5530,7 @@ static int __set_pte_range(struct vm_fault *vmf, struct folio *folio,
 		folio_add_new_anon_rmap(private_folio, vma, addr,
 					RMAP_EXCLUSIVE);
 		folio_add_lru_vma(private_folio, vma);
-		nacre_private_claim(vma->vm_mm, vmf->pte,
+		nacre_private_claim(vma->vm_mm, addr, vmf->pte,
 			pte_val(pfn_pte(folio_pfn(private_folio),
 					__pgprot(pte_val(entry) & 0xff))),
 			page_to_phys(page), 2);
@@ -5543,11 +5555,11 @@ static int __set_pte_range(struct vm_fault *vmf, struct folio *folio,
         (vma->vm_flags & VM_SHARED) && vma_is_anon_shmem(vma)) {
         /* Eager population installs each fresh shmem page before fork can inherit it. */
         VM_BUG_ON_FOLIO(nr != 1 || PageNacre(page), folio);
-        nacre_private_claim(vma->vm_mm, vmf->pte, pte_val(entry), 0,
+        nacre_private_claim(vma->vm_mm, addr, vmf->pte, pte_val(entry), 0,
                             NACRE_LEAF_SHARED_ZERO);
     } else if (nacre_mm_private(vma->vm_mm) && write && !(vma->vm_flags & VM_SHARED)) {
 		VM_BUG_ON_FOLIO(nr != 1 || page == vmf->page, folio);
-		nacre_private_claim(vma->vm_mm, vmf->pte, pte_val(entry),
+		nacre_private_claim(vma->vm_mm, addr, vmf->pte, pte_val(entry),
 				    page_to_phys(vmf->page), 2);
 	} else
 	set_ptes(vma->vm_mm, addr, vmf->pte, entry, nr);
