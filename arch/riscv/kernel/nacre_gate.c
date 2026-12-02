@@ -485,6 +485,7 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
         regs->badaddr = value;
         fallthrough;
     case CAUSE_IRQ_FLAG | IRQ_S_TIMER:
+    case CAUSE_IRQ_FLAG | IRQ_S_EXT:
         regs->a0 = regs->orig_a0 = regs->a1 = regs->a2 = 0;
         regs->a3 = regs->a4 = regs->a5 = regs->a7 = 0;
         regs->cause = kind;
@@ -513,7 +514,8 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
     instrumentation_end();
     switch (regs->cause) {
 	case CAUSE_IRQ_FLAG | IRQ_S_TIMER:
-		/* do_irq acknowledges/rearms the timer before irqentry_exit. */
+	case CAUSE_IRQ_FLAG | IRQ_S_EXT:
+		/* Dispatch the interrupt before irqentry_exit. */
 		do_irq(regs);
 		break;
 	case EXC_SYSCALL:
