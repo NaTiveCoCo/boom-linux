@@ -8,7 +8,7 @@
 
 #include <asm/word-at-a-time.h>
 
-#ifdef NACRE
+#if defined(NACRE) && !defined(CONFIG_NACRE_SW_BASELINE)
 static __always_inline long nacre_strnlen_user_staged_result(
 	const struct nacre_uaccess_string_read_desc *desc,
 	unsigned long count, unsigned long max)
@@ -125,13 +125,13 @@ long strnlen_user(const char __user *str, long count)
 
 	if (can_do_masked_user_access()) {
 		long retval;
-#ifdef NACRE
+#if defined(NACRE) && !defined(CONFIG_NACRE_SW_BASELINE)
 		struct nacre_uaccess_string_read_desc nacre_desc;
 		int nacre_ret;
 #endif
 
 		str = masked_user_access_begin(str);
-#ifdef NACRE
+#if defined(NACRE) && !defined(CONFIG_NACRE_SW_BASELINE)
 		nacre_strnlen_user_init_desc(&nacre_desc, count, _RET_IP_);
 		nacre_ret = nacre_uaccess_string_read_begin((unsigned long)str,
 							  count, &nacre_desc);
@@ -161,7 +161,7 @@ long strnlen_user(const char __user *str, long count)
 	if (likely(src_addr < max_addr)) {
 		unsigned long max = max_addr - src_addr;
 		long retval;
-#ifdef NACRE
+#if defined(NACRE) && !defined(CONFIG_NACRE_SW_BASELINE)
 		struct nacre_uaccess_string_read_desc nacre_desc;
 		int nacre_ret;
 #endif
@@ -174,7 +174,7 @@ long strnlen_user(const char __user *str, long count)
 			max = count;
 
 		if (user_read_access_begin(str, max)) {
-#ifdef NACRE
+#if defined(NACRE) && !defined(CONFIG_NACRE_SW_BASELINE)
 			nacre_strnlen_user_init_desc(&nacre_desc, count, _RET_IP_);
 			nacre_ret = nacre_uaccess_string_read_begin(
 				(unsigned long)str, max, &nacre_desc);

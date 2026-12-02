@@ -90,7 +90,7 @@ do {								\
 } while (0)
 #endif /* CONFIG_64BIT */
 
-#ifdef NACRE
+#if defined(NACRE) && !defined(CONFIG_NACRE_SW_BASELINE)
 #define __nacre_get_user_private_or_asm(insn, x, ptr, err)	\
 do {								\
 	unsigned long __nacre_value;				\
@@ -282,7 +282,7 @@ do {								\
 	}							\
 } while (0)
 
-#ifdef NACRE
+#if defined(NACRE) && !defined(CONFIG_NACRE_SW_BASELINE)
 #define __nacre_put_user_private_or_nocheck(x, ptr, err)		\
 do {									\
 	int __nacre_ret;							\
@@ -378,7 +378,7 @@ raw_copy_from_user(void *to, const void __user *from, unsigned long n)
 {
 	unsigned long ret;
 
-#ifdef NACRE
+#if defined(NACRE) && !defined(CONFIG_NACRE_SW_BASELINE)
 	if (unlikely(nacre_private_data_uaccess_fast_active()) && n)
 		return nacre_copy_from_user_slow(to, from, n, _RET_IP_);
 #endif
@@ -392,7 +392,7 @@ raw_copy_to_user(void __user *to, const void *from, unsigned long n)
 {
 	unsigned long ret;
 
-#ifdef NACRE
+#if defined(NACRE) && !defined(CONFIG_NACRE_SW_BASELINE)
 	if (unlikely(nacre_private_data_uaccess_fast_active()) && n)
 		return nacre_copy_to_user_slow(to, from, n, _RET_IP_);
 #endif
@@ -417,7 +417,7 @@ unsigned long __must_check clear_user(void __user *to, unsigned long n)
 	if (!access_ok(to, n))
 		return n;
 
-#ifdef NACRE
+#if defined(NACRE) && !defined(CONFIG_NACRE_SW_BASELINE)
 	if (unlikely(nacre_private_data_uaccess_fast_active()) && n)
 		return nacre_clear_user_slow(to, n, _RET_IP_);
 #endif

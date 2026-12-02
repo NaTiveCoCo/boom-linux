@@ -20,7 +20,7 @@
 	(((long) dst | (long) src) & (sizeof(long) - 1))
 #endif
 
-#ifdef NACRE
+#if defined(NACRE) && !defined(CONFIG_NACRE_SW_BASELINE)
 static __always_inline long nacre_strncpy_from_user_staged_result(
 	const struct nacre_uaccess_string_read_desc *desc,
 	unsigned long count, unsigned long max)
@@ -153,7 +153,7 @@ long strncpy_from_user(char *dst, const char __user *src, long count)
 		long retval;
 
 		src = masked_user_access_begin(src);
-#ifdef NACRE
+#if defined(NACRE) && !defined(CONFIG_NACRE_SW_BASELINE)
 		{
 			struct nacre_uaccess_string_read_desc nacre_desc;
 			int nacre_ret;
@@ -201,7 +201,7 @@ long strncpy_from_user(char *dst, const char __user *src, long count)
 		kasan_check_write(dst, count);
 		check_object_size(dst, count, false);
 		if (user_read_access_begin(src, max)) {
-#ifdef NACRE
+#if defined(NACRE) && !defined(CONFIG_NACRE_SW_BASELINE)
 			struct nacre_uaccess_string_read_desc nacre_desc;
 			int nacre_ret;
 

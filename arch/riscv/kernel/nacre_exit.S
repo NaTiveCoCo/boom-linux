@@ -40,8 +40,10 @@ SYM_FUNC_START(nacre_unregister_asm)
 	sd t0, 144(sp)
 	csrr t0, CSR_SCRATCH
 	sd t0, 152(sp)
+#ifndef CONFIG_NACRE_SW_BASELINE
 	csrr t0, NACRE_CSR_ASSTATUS
 	sd t0, 160(sp)
+#endif
 	la a3, nacre_unregister_return
 	mv a4, sp
 	mv a5, tp
@@ -49,7 +51,9 @@ SYM_FUNC_START(nacre_unregister_asm)
 	li t0, SR_SPP
 	csrs CSR_STATUS, t0
 	li t0, NACRE_ASSTATUS_SPA
+#ifndef CONFIG_NACRE_SW_BASELINE
 	csrs NACRE_CSR_ASSTATUS, t0
+#endif
 	.globl nacre_unregister_enter
 nacre_unregister_enter:
 	sret
@@ -64,8 +68,10 @@ nacre_unregister_return:
 	csrw CSR_TVAL, t0
 	ld t0, 152(sp)
 	csrw CSR_SCRATCH, t0
+#ifndef CONFIG_NACRE_SW_BASELINE
 	ld t0, 160(sp)
 	csrw NACRE_CSR_ASSTATUS, t0
+#endif
 	ld ra, 0(sp)
 	ld gp, 8(sp)
 	ld tp, 16(sp)

@@ -43,7 +43,9 @@ SYM_CODE_START(nacre_gate_entry)
 	csrw CSR_SCRATCH, zero
 	/* Scheduling may return directly to an ordinary task without another trap. */
 	li t0, NACRE_ASSTATUS_SPA
+#ifndef CONFIG_NACRE_SW_BASELINE
 	csrc NACRE_CSR_ASSTATUS, t0
+#endif
 	load_global_pointer
 	scs_load_current
 	/* R retains CID/PID/U even when the handler schedules another task. */
@@ -92,7 +94,9 @@ SYM_CODE_START(nacre_gate_return)
 	csrw CSR_SCRATCH, zero
 	/* Nested ordinary S traps overwrite SPA; reconstruct it at this exit. */
 	li t0, NACRE_ASSTATUS_SPA
+#ifndef CONFIG_NACRE_SW_BASELINE
 	csrs NACRE_CSR_ASSTATUS, t0
+#endif
 	REG_L t0, PT_STATUS(sp)
 	li t1, ~(SR_SIE | SR_SPIE | SR_SUM | SR_FS_VS)
 	and t0, t0, t1

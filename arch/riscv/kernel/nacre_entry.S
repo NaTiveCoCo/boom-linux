@@ -41,7 +41,9 @@ nacre_register_enter:
 	/* Keep the standard stvec: AS services enter the dedicated early gate. */
 	csrw CSR_SCRATCH, zero
 	li t0, NACRE_ASSTATUS_SPA
+#ifndef CONFIG_NACRE_SW_BASELINE
 	csrs NACRE_CSR_ASSTATUS, t0
+#endif
 	sret
 SYM_CODE_END(nacre_exec_handoff_asm)
 ASM_NOKPROBE(nacre_exec_handoff_asm)
