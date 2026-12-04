@@ -43,9 +43,9 @@ static unsigned long checked(unsigned long fid, unsigned long root,
 }
 
 #ifdef CONFIG_NACRE_SW_BASELINE
-void nacre_shadow_update(struct mm_struct *mm, unsigned long addr, unsigned long value)
+unsigned long nacre_shadow_update(struct mm_struct *mm, unsigned long addr, unsigned long value)
 {
-	checked(NACRE_SW_SHADOW_UPDATE, __pa(mm->pgd), addr, value, 0);
+	return checked(NACRE_SW_SHADOW_UPDATE, __pa(mm->pgd), addr, value, 0);
 }
 
 void nacre_shadow_fork(struct mm_struct *src, struct mm_struct *dst,

@@ -11,7 +11,7 @@
 #ifdef CONFIG_NACRE_SW_BASELINE
 #define NACRE_SW_SHADOW_UPDATE 0x65
 #define NACRE_SW_SHADOW_FORK_VA 0x66
-void nacre_shadow_update(struct mm_struct *mm, unsigned long addr, unsigned long value);
+unsigned long nacre_shadow_update(struct mm_struct *mm, unsigned long addr, unsigned long value);
 void nacre_shadow_fork(struct mm_struct *src, struct mm_struct *dst, unsigned long addr, unsigned long value);
 #endif
 

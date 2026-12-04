@@ -5330,6 +5330,22 @@ int shmem_zero_setup(struct vm_area_struct *vma)
 		fput(vma->vm_file);
 	vma->vm_file = file;
 	vma->vm_ops = &shmem_anon_vm_ops;
+#ifdef CONFIG_NACRE_SW_BASELINE
+	if (nacre_mm_private(vma->vm_mm) && (vma->vm_flags & VM_SHARED)) {
+		int nrc = nacre_shmem_create(file_inode(file));
+		if (nrc) {
+			fput(file);
+			vma->vm_file = NULL;
+			return nrc;
+		}
+		nrc = nacre_shmem_mmap(file, vma);
+		if (nrc < 0) {
+			fput(file);
+			vma->vm_file = NULL;
+			return nrc;
+		}
+	}
+#endif
 
 	return 0;
 }

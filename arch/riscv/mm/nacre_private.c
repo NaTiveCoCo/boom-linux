@@ -32,29 +32,42 @@ void nacre_protnone_finish(struct mm_struct *mm, unsigned long start,
 /* M reports final retirement; a shared PFN keeps its one protection reference. */
 void nacre_private_released(unsigned long old, unsigned long retired)
 {
-#ifndef CONFIG_NACRE_SW_BASELINE
 	struct page *page = pfn_to_page(pte_pfn(__pte(old)));
 	BUG_ON(!pte_nacre(__pte(old)) || !PageNacre(page) || retired > 1);
 	if (retired) {
 		ClearPageNacre(page);
-		/* The last PTE was revoked, fenced and scrubbed before NORMAL. */
+		/* The last PTE was revoked, fenced and scrubbed before returning to Linux buddy. */
 		put_page(page);
 	}
-#endif
 }
 
 void nacre_private_claim(struct mm_struct *mm, unsigned long addr, void *slot, unsigned long value,
 			 unsigned long source, unsigned long op)
 {
 #ifdef CONFIG_NACRE_SW_BASELINE
+	struct page *page = pfn_to_page(pte_pfn(__pte(value)));
+	unsigned long old = READ_ONCE(*(unsigned long *)slot);
 	struct sbiret ret;
 
-	BUG_ON(!nacre_mm_managed(mm));
+	BUG_ON(!nacre_mm_managed(mm) || PageNacre(page) || PageCompound(page) ||
+	       PageReserved(page) || is_zero_pfn(page_to_pfn(page)));
+	/* Hold one protection reference until M-Bitmap scrubs and clears the 1-bit tag. */
+	get_page(page);
+	SetPageNacre(page);
 	value = pte_val(pte_mknacre(__pte(value)));
 	WRITE_ONCE(*(unsigned long *)slot, value);
 	ret = sbi_ecall(NACRE_SBI_REGISTER_EXT, 0x63, __pa(mm->pgd),
-			addr, source, value, op == NACRE_LEAF_COW_REPLACE, 0);
-	BUG_ON(ret.error);
+			addr, source, value, op, 0);
+	if (ret.error) {
+		ClearPageNacre(page);
+		put_page(page);
+		panic("M-Bitmap private claim error=%ld root=%lx addr=%lx value=%lx source=%lx op=%lu",
+		      ret.error, __pa(mm->pgd), addr, value, source, op);
+	}
+	if (op == NACRE_LEAF_COW_REPLACE)
+		nacre_private_released(old, ret.value);
+	else
+		BUG_ON(ret.value);
 #else
 	struct page *page = pfn_to_page(pte_pfn(__pte(value)));
 	struct sbiret ret;
@@ -157,12 +170,7 @@ static int take_vma(struct vm_area_struct *vma)
 		if (resident_protnone(value))
 			value = pfn_pte(pte_pfn(value), PAGE_READ);
 		if (keep) {
-			#ifdef CONFIG_NACRE_SW_BASELINE
-			nacre_private_claim(mm, t.addr, t.slot, pte_val(value),
-					    page_to_phys(t.page), 0);
-#else
 			nacre_private_claim(mm, t.addr, t.slot, pte_val(value), 0, 0);
-#endif
 		} else {
 			value = pfn_pte(folio_pfn(fresh), __pgprot(pte_val(value) & 0xff));
 			__folio_mark_uptodate(fresh);

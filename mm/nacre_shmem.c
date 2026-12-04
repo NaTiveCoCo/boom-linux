@@ -181,10 +181,20 @@ static const struct vm_operations_struct protected_ops = {
 void nacre_shmem_map(struct vm_fault *vmf, unsigned long value)
 {
     struct nacre_shmem *o = SHMEM_I(file_inode(vmf->vma->vm_file))->nacre;
+#ifdef CONFIG_NACRE_SW_BASELINE
+    unsigned long nacre_val = pte_val(pte_mknacre(__pte(value)));
+    struct sbiret r;
+    WRITE_ONCE(*(unsigned long *)vmf->pte, nacre_val);
+    r = sbi_ecall(NACRE_SBI_REGISTER_EXT, 0x63,
+        __pa(vmf->vma->vm_mm->pgd), vmf->address, o->handle,
+        nacre_val, LEAF_OBJECT_MAP, vmf->pgoff);
+    BUG_ON(r.error || r.value);
+#else
     struct sbiret r = sbi_ecall(NACRE_SBI_REGISTER_EXT, 13,
         __pa(vmf->vma->vm_mm->pgd), __pa(vmf->pte), value,
         o->handle, LEAF_OBJECT_MAP, vmf->pgoff);
     BUG_ON(r.error || r.value);
+#endif
 }
 
 /* M already scrubbed and fenced the object hold before Linux releases PFNs. */
