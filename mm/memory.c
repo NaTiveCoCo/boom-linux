@@ -986,10 +986,17 @@ static __always_inline void __copy_present_ptes(struct vm_area_struct *dst_vma,
 		pte_t pte, unsigned long addr, int nr, bool nacre_batch)
 {
 	struct mm_struct *src_mm = src_vma->vm_mm;
+	/* Batch operations require hardware V; pte_present() includes PROT_NONE. */
+	bool batchable = nacre_batch && nr == 1 && (pte_val(pte) & _PAGE_PRESENT) &&
+			 pte_nacre(pte) && !pte_special(pte) && !pte_protnone(pte);
+	bool cow_wrprot = is_cow_mapping(src_vma->vm_flags) && pte_write(pte);
+	bool defer_wrprot = batchable && cow_wrprot &&
+			    nacre_mm_private(src_mm) && nacre_ptp_contains(src_pte);
 
 	/* If it's a COW mapping, write protect it both processes. */
-	if (is_cow_mapping(src_vma->vm_flags) && pte_write(pte)) {
-		wrprotect_ptes(src_mm, addr, src_pte, nr);
+	if (cow_wrprot) {
+		if (!defer_wrprot)
+			wrprotect_ptes(src_mm, addr, src_pte, nr);
 		pte = pte_wrprotect(pte);
 	}
 
@@ -1001,10 +1008,9 @@ static __always_inline void __copy_present_ptes(struct vm_area_struct *dst_vma,
 	if (!userfaultfd_wp(dst_vma))
 		pte = pte_clear_uffd_wp(pte);
 
-	/* Batch operations require hardware V; pte_present() includes PROT_NONE. */
-	if (nacre_batch && nr == 1 && (pte_val(pte) & _PAGE_PRESENT) && pte_nacre(pte) &&
-	    !pte_special(pte) && !pte_protnone(pte)) {
-		nacre_ptp_fork_add(dst_vma->vm_mm, addr, dst_pte, pte_val(pte));
+	if (batchable) {
+		nacre_ptp_fork_add(dst_vma->vm_mm, addr, dst_pte, pte_val(pte),
+				   defer_wrprot);
 	} else {
 		if (nacre_batch) nacre_ptp_fork_flush();
 		set_ptes(dst_vma->vm_mm, addr, dst_pte, pte, nr);

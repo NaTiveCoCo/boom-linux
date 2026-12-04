@@ -11,6 +11,7 @@
 
 struct nacre_ptp_fork_batch {
 	unsigned long count;
+	unsigned long wrprotect_mask;
 	unsigned long entries_pte[NACRE_PTP_BATCH_MAX];
 	unsigned short indices[NACRE_PTP_BATCH_MAX];
 };
@@ -68,7 +69,7 @@ void nacre_ptp_fork_begin(struct mm_struct *mm, void *l0);
 void nacre_ptp_fork_flush(void);
 void nacre_ptp_fork_end(void);
 void nacre_ptp_fork_add(struct mm_struct *mm, unsigned long addr, void *slot,
-			unsigned long value);
+			unsigned long value, bool wrprotect);
 unsigned long nacre_ptp_zap_batch(struct mm_struct *mm, void *l0,
 				 const unsigned short *indices, unsigned long count);
 unsigned long nacre_ptp_update(void *slot, unsigned long value, unsigned long op);
