@@ -369,7 +369,8 @@ void free_pgd_range(struct mmu_gather *tlb,
 		/* The shared Agent subtree survives until final pgd_free(). */
 		if (nacre_agent_slot(tlb->mm, addr))
 			continue;
-		if (tlb->mm->context.nacre_prepared) {
+		if (tlb->mm->context.nacre_prepared &&
+		    !IS_ENABLED(CONFIG_NACRE_SW_BASELINE)) {
 			/* Sv39 folds PGD/P4D/PUD; M reads the protected root slot. */
 			pud_t entry = __pud(nacre_root_entry(tlb->mm, addr));
 
