@@ -1,3 +1,9 @@
+NACRE Fork Note:
+This repository is a NACRE-extended fork of Linux 6.12 (untrusted S-mode host
+kernel, outside the confidentiality TCB) for https://github.com/NaTiveCoCo/nacc_boom.
+See NACRE.md for the modification overview, new nacre_* files, diff commands,
+and branch map (NACRE-porting / m-bitmap-1b).
+
 Linux kernel
 ============
 
