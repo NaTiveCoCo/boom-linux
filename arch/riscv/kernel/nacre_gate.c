@@ -62,12 +62,18 @@ _Static_assert(sizeof(kernel_siginfo_t) == 48 && offsetof(kernel_siginfo_t, si_c
 #define NACRE_GATE_XATTR 0x1004
 
 /* Resolve a syscall operand without reading protected data or raising SIGSEGV. */
-static long nacre_user_access(unsigned long address, unsigned long permissions)
+static long nacre_user_access(unsigned long address, unsigned long permissions,
+                              unsigned long hint_pages)
 {
     bool unlocked = false;
     int rc;
     BUG_ON(permissions != 2 && permissions != 4);
     mmap_read_lock(current->mm);
+    if (hint_pages > 1 && nacre_prefault_anon_batch(current->mm, address,
+            permissions, min(hint_pages, (unsigned long)NACRE_PTP_BATCH_MAX))) {
+        mmap_read_unlock(current->mm);
+        return 0;
+    }
     rc = fixup_user_fault(current->mm, address,
                          permissions == 4 ? FAULT_FLAG_WRITE : 0, &unlocked);
     mmap_read_unlock(current->mm);
@@ -542,7 +548,7 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
             #ifdef NACRE_PROFILE
             nacre_prof_gate_sub_begin(3);
 #endif
-            regs->a0 = nacre_user_access(value, buffer);
+            regs->a0 = nacre_user_access(value, buffer, count);
 #ifdef NACRE_PROFILE
             nacre_prof_gate_sub_end();
 #endif

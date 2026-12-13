@@ -10,6 +10,22 @@
 #define NACRE_POOL_DRAIN     0x56
 #define NACRE_PTP_BATCH_MAX  64
 
+#define NACRE_LEAF_CLAIM_BATCH 0x57
+
+struct nacre_ptp_claim_entry {
+	unsigned short index;
+	unsigned short op;
+	unsigned int pad;
+	unsigned long value;
+	unsigned long source;
+};
+
+struct nacre_ptp_claim_batch {
+	unsigned long count;
+	struct nacre_ptp_claim_entry entries[NACRE_PTP_BATCH_MAX];
+};
+_Static_assert(sizeof(struct nacre_ptp_claim_batch) <= 4096, "claim batch exceeds page");
+
 struct nacre_ptp_fork_batch {
 	unsigned long count;
 	unsigned long wrprotect_mask;
@@ -35,6 +51,7 @@ struct page;
 #define NACRE_LEAF_COW_REPLACE 4
 #define NACRE_LEAF_SHARED_ZERO 5
 #define NACRE_LEAF_REUSE_CLEAN 7
+#define NACRE_LEAF_COPY_REUSE 8
 
 #define NACRE_CLEAN_POOL_MAGIC 0x4e414352504f4f4cUL
 void nacre_clean_pool_mm_get(void);
@@ -49,6 +66,12 @@ int nacre_private_prepare(struct mm_struct *mm);
 int nacre_protnone_reserve(struct mm_struct *mm, unsigned long start, unsigned long end);
 void nacre_protnone_finish(struct mm_struct *mm, unsigned long start,
 			   unsigned long end, bool abort);
+int nacre_prefault_anon_batch(struct mm_struct *mm, unsigned long address,
+			      unsigned long permissions, unsigned long max_pages);
+void nacre_private_claim_batch(struct mm_struct *mm, pte_t *l0_base,
+		struct page **pages, const unsigned short *indices,
+		const unsigned short *ops, const unsigned long *values,
+		const unsigned long *sources, unsigned long count);
 void nacre_private_claim(struct mm_struct *mm, void *slot, unsigned long value,
                          unsigned long source, unsigned long op);
 

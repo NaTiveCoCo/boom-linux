@@ -5523,17 +5523,35 @@ vm_fault_t do_set_pmd(struct vm_fault *vmf, struct page *page)
 }
 #endif
 
-/**
- * set_pte_range - Set a range of PTEs to point to pages in a folio.
- * @vmf: Fault decription.
- * @folio: The folio that contains @page.
- * @page: The first page to create a PTE for.
- * @nr: The number of PTEs to create.
- * @addr: The first address to create a PTE for.
- */
+#define NACRE_SPEC_GFP (GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN)
+
+static struct folio *nacre_alloc_leaf(struct vm_area_struct *vma,
+				      unsigned long addr, bool *reused, gfp_t gfp)
+{
+	struct folio *folio = nacre_clean_pool_pop();
+
+	*reused = !!folio;
+	if (!folio) {
+		if (gfp == GFP_KERNEL)
+			return folio_prealloc(vma->vm_mm, vma, addr, false);
+		folio = vma_alloc_folio(GFP_HIGHUSER_MOVABLE | __GFP_NORETRY |
+					__GFP_NOWARN, 0, vma, addr, false);
+		if (!folio)
+			return NULL;
+	}
+	if (mem_cgroup_charge(folio, vma->vm_mm, gfp)) {
+		folio_put(folio);
+		return NULL;
+	}
+	if (gfp == GFP_KERNEL)
+		folio_throttle_swaprate(folio, gfp);
+	return folio;
+}
+
 static int __set_pte_range(struct vm_fault *vmf, struct folio *folio,
 		struct page *page, unsigned int nr, unsigned long addr,
-		struct folio **nacre_import_folio, bool *nacre_imported)
+		struct folio **nacre_import_folio, bool *nacre_imported,
+		bool nacre_import_reused)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	bool write = vmf->flags & FAULT_FLAG_WRITE;
@@ -5555,6 +5573,7 @@ static int __set_pte_range(struct vm_fault *vmf, struct folio *folio,
 
 	if (unlikely(nacre_import_folio && *nacre_import_folio)) {
 		struct folio *private_folio = *nacre_import_folio;
+		pte_t new_entry;
 
 		VM_BUG_ON_FOLIO(nr != 1, private_folio);
 		*nacre_import_folio = NULL;
@@ -5562,10 +5581,12 @@ static int __set_pte_range(struct vm_fault *vmf, struct folio *folio,
 		folio_add_new_anon_rmap(private_folio, vma, addr,
 					RMAP_EXCLUSIVE);
 		folio_add_lru_vma(private_folio, vma);
-		nacre_private_claim(vma->vm_mm, vmf->pte,
-			pte_val(pfn_pte(folio_pfn(private_folio),
-					__pgprot(pte_val(entry) & 0xff))),
-			page_to_phys(page), 2);
+		new_entry = pfn_pte(folio_pfn(private_folio),
+				    __pgprot(pte_val(entry) & 0xff));
+		page_table_check_ptes_set(vma->vm_mm, vmf->pte, new_entry, 1);
+		nacre_private_claim(vma->vm_mm, vmf->pte, pte_val(new_entry),
+			page_to_phys(page), nacre_import_reused ?
+			NACRE_LEAF_COPY_REUSE : NACRE_LEAF_COPY);
 		if (nacre_imported)
 			*nacre_imported = true;
 		update_mmu_cache_range(vmf, vma, addr, vmf->pte, nr);
@@ -5602,10 +5623,18 @@ static int __set_pte_range(struct vm_fault *vmf, struct folio *folio,
 						       mm_counter_file(folio);
 }
 
+/**
+ * set_pte_range - Set a range of PTEs to point to pages in a folio.
+ * @vmf: Fault decription.
+ * @folio: The folio that contains @page.
+ * @page: The first page to create a PTE for.
+ * @nr: The number of PTEs to create.
+ * @addr: The first address to create a PTE for.
+ */
 void set_pte_range(struct vm_fault *vmf, struct folio *folio,
 		struct page *page, unsigned int nr, unsigned long addr)
 {
-	__set_pte_range(vmf, folio, page, nr, addr, NULL, NULL);
+	__set_pte_range(vmf, folio, page, nr, addr, NULL, NULL, false);
 }
 
 static bool vmf_pte_changed(struct vm_fault *vmf)
@@ -5616,27 +5645,12 @@ static bool vmf_pte_changed(struct vm_fault *vmf)
 	return !pte_none(ptep_get(vmf->pte));
 }
 
-/**
- * finish_fault - finish page fault once we have prepared the page to fault
- *
- * @vmf: structure describing the fault
- *
- * This function handles all that is needed to finish a page fault once the
- * page to fault in is prepared. It handles locking of PTEs, inserts PTE for
- * given page, adds reverse page mapping, handles memcg charges and LRU
- * addition.
- *
- * The function expects the page to be locked and on success it consumes a
- * reference of a page being mapped (for the PTE which maps it).
- *
- * Return: %0 on success, %VM_FAULT_ code in case of error.
- */
-vm_fault_t finish_fault(struct vm_fault *vmf)
+static vm_fault_t __finish_fault(struct vm_fault *vmf,
+		struct folio **nacre_import_folio, bool nacre_import_reused)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	struct page *page;
 	struct folio *folio;
-	struct folio *nacre_import_folio = NULL;
 	vm_fault_t ret;
 	bool is_cow = (vmf->flags & FAULT_FLAG_WRITE) &&
 		      !(vma->vm_flags & VM_SHARED);
@@ -5706,24 +5720,14 @@ vm_fault_t finish_fault(struct vm_fault *vmf)
 		}
 	}
 
-	if (unlikely(nacre_should_import_file_leaf(vma, addr, is_cow,
-						  nr_pages))) {
-		ret = vmf_anon_prepare(vmf);
-		if (ret)
-			return ret;
-		nacre_import_folio = folio_prealloc(vma->vm_mm, vma, addr,
-						   false);
-		if (!nacre_import_folio)
-			return VM_FAULT_OOM;
-	}
+	/* Only do_read_fault can supply a private file destination. */
+	BUG_ON(nacre_should_import_file_leaf(vma, addr, is_cow, nr_pages) !=
+	       !!(nacre_import_folio && *nacre_import_folio));
 
 	vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd,
 				       addr, &vmf->ptl);
-	if (!vmf->pte) {
-		if (nacre_import_folio)
-			folio_put(nacre_import_folio);
+	if (!vmf->pte)
 		return VM_FAULT_NOPAGE;
-	}
 
 	/* Re-check under ptl */
 	if (nr_pages == 1 && unlikely(vmf_pte_changed(vmf))) {
@@ -5738,7 +5742,7 @@ vm_fault_t finish_fault(struct vm_fault *vmf)
 
 	folio_ref_add(folio, nr_pages - 1);
 	type = __set_pte_range(vmf, folio, page, nr_pages, addr,
-			       &nacre_import_folio, &nacre_imported);
+			       nacre_import_folio, &nacre_imported, nacre_import_reused);
 	add_mm_counter(vma->vm_mm, type, nr_pages);
 	if (unlikely(nacre_imported))
 		put_page(page);
@@ -5746,8 +5750,357 @@ vm_fault_t finish_fault(struct vm_fault *vmf)
 
 unlock:
 	pte_unmap_unlock(vmf->pte, vmf->ptl);
-	if (nacre_import_folio)
-		folio_put(nacre_import_folio);
+	return ret;
+}
+
+/**
+ * finish_fault - finish page fault once we have prepared the page to fault
+ *
+ * @vmf: structure describing the fault
+ *
+ * This function handles all that is needed to finish a page fault once the
+ * page to fault in is prepared. It handles locking of PTEs, inserts PTE for
+ * given page, adds reverse page mapping, handles memcg charges and LRU
+ * addition.
+ *
+ * The function expects the page to be locked and on success it consumes a
+ * reference of a page being mapped (for the PTE which maps it).
+ *
+ * Return: %0 on success, %VM_FAULT_ code in case of error.
+ */
+vm_fault_t finish_fault(struct vm_fault *vmf)
+{
+	return __finish_fault(vmf, NULL, false);
+}
+
+/* Keep the fault scratch space off the kernel stack. Only the compact
+ * prefix of pages/indices/ops/values/sources is submitted to M.
+ */
+struct nacre_fault_batch {
+	struct folio *dst[NACRE_PTP_BATCH_MAX];
+	struct folio *src[NACRE_PTP_BATCH_MAX];
+	bool locked[NACRE_PTP_BATCH_MAX];
+	unsigned char owner[NACRE_PTP_BATCH_MAX];
+	bool reused[NACRE_PTP_BATCH_MAX];
+	struct page *pages[NACRE_PTP_BATCH_MAX];
+	unsigned short indices[NACRE_PTP_BATCH_MAX];
+	unsigned short ops[NACRE_PTP_BATCH_MAX];
+	unsigned long values[NACRE_PTP_BATCH_MAX];
+	unsigned long sources[NACRE_PTP_BATCH_MAX];
+};
+static_assert(sizeof(struct nacre_fault_batch) <= PAGE_SIZE);
+
+static void nacre_fault_batch_put(struct nacre_fault_batch *b, unsigned int nr)
+{
+	unsigned int i;
+
+	for (i = 0; i < nr; i++)
+		if (b->locked[i])
+			folio_unlock(b->src[i]);
+	for (i = 0; i < nr; i++) {
+		if (b->src[i])
+			folio_put(b->src[i]);
+		if (b->dst[i])
+			folio_put(b->dst[i]);
+	}
+	kfree(b);
+}
+
+static void nacre_fault_add(struct nacre_fault_batch *b, unsigned int i,
+		unsigned int j, struct vm_area_struct *vma, unsigned long addr,
+		pte_t entry, struct page *source)
+{
+	struct folio *dst = b->dst[i];
+
+	__folio_mark_uptodate(dst);
+	folio_add_new_anon_rmap(dst, vma, addr, RMAP_EXCLUSIVE);
+	folio_add_lru_vma(dst, vma);
+	b->pages[j] = &dst->page;
+	b->indices[j] = pte_index(addr);
+	b->values[j] = pte_val(entry);
+	if (source) {
+		b->sources[j] = page_to_phys(source);
+		b->ops[j] = b->reused[i] ? NACRE_LEAF_COPY_REUSE : NACRE_LEAF_COPY;
+	} else {
+		b->ops[j] = b->reused[i] ? NACRE_LEAF_REUSE_CLEAN : NACRE_LEAF_ZERO;
+	}
+	b->dst[i] = NULL;
+}
+
+static void nacre_fault_commit(struct nacre_fault_batch *b, unsigned int mapped,
+		struct vm_area_struct *vma, unsigned long start, pte_t *pte,
+		struct vm_fault *vmf)
+{
+	pte_t *l0 = pte - pte_index(start);
+	unsigned int i;
+
+	for (i = 0; i < mapped; i++)
+		page_table_check_ptes_set(vma->vm_mm, l0 + b->indices[i],
+					  __pte(b->values[i]), 1);
+	nacre_private_claim_batch(vma->vm_mm, l0, b->pages, b->indices,
+				  b->ops, b->values, b->sources, mapped);
+	add_mm_counter(vma->vm_mm, MM_ANONPAGES, mapped);
+	for (i = 0; i < mapped; i++) {
+		unsigned long addr = (start & PMD_MASK) + b->indices[i] * PAGE_SIZE;
+
+		update_mmu_cache_range(vmf, vma, addr, l0 + b->indices[i], 1);
+	}
+}
+
+/* Snapshot candidates only. Recheck each PTE under PTL before publication. */
+static u64 nacre_empty_ptes(struct mm_struct *mm, pmd_t *pmd,
+			    unsigned long start, unsigned int nr, bool require_first)
+{
+	spinlock_t *ptl;
+	pte_t *pte;
+	unsigned int i;
+	u64 mask = 0;
+
+	BUILD_BUG_ON(NACRE_PTP_BATCH_MAX > 64);
+	pte = pte_offset_map_lock(mm, pmd, start, &ptl);
+	if (!pte)
+		return 0;
+	for (i = 0; i < nr; i++)
+		if (pte_none(ptep_get(pte + i)))
+			mask |= BIT_ULL(i);
+		else if (!i && require_first)
+			break;
+	pte_unmap_unlock(pte, ptl);
+	return mask;
+}
+
+/* The gate holds mmap_read_lock. Leave nonempty first slots to fixup_user_fault. */
+int nacre_prefault_anon_batch(struct mm_struct *mm, unsigned long address,
+			      unsigned long permissions, unsigned long max_pages)
+{
+	struct vm_area_struct *vma = find_vma(mm, address);
+	unsigned long start = address & PAGE_MASK, end;
+	unsigned int i, nr, mapped = 0;
+	u64 empty_mask;
+	struct nacre_fault_batch *b;
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+	pte_t *pte;
+	spinlock_t *ptl;
+
+	BUG_ON(max_pages > NACRE_PTP_BATCH_MAX);
+	if (!vma || address < vma->vm_start || !vma_is_anonymous(vma) ||
+	    !nacre_should_install_private_leaf(vma, start) || userfaultfd_armed(vma) ||
+	    check_stable_address_space(mm))
+		return 0;
+	if (!(vma->vm_flags & (permissions == 4 ? VM_WRITE : VM_READ)))
+		return 0;
+	if (!arch_vma_access_permitted(vma, permissions == 4, false, false))
+		return 0;
+	end = min3(vma->vm_end, (start & PMD_MASK) + PMD_SIZE,
+		   start + max_pages * PAGE_SIZE);
+	nr = (end - start) >> PAGE_SHIFT;
+	if (nr <= 1 || !nacre_should_install_private_leaf(vma, end - PAGE_SIZE) ||
+	    anon_vma_prepare(vma))
+		return 0;
+
+	p4d = p4d_alloc(mm, pgd_offset(mm, start), start);
+	if (!p4d)
+		return 0;
+	pud = pud_alloc(mm, p4d, start);
+	if (!pud || pud_leaf(*pud))
+		return 0;
+	pmd = pmd_alloc(mm, pud, start);
+	if (!pmd || pmd_trans_huge(*pmd) || pmd_devmap(*pmd) ||
+	    pmd_leaf(*pmd) || pte_alloc(mm, pmd))
+		return 0;
+
+	empty_mask = nacre_empty_ptes(mm, pmd, start, nr, true);
+	if (!(empty_mask & BIT_ULL(0)))
+		return 0;
+	b = kzalloc(sizeof(*b), NACRE_SPEC_GFP);
+	if (!b)
+		return 0;
+	for (i = 0; i < nr; i++) {
+		if (!(empty_mask & BIT_ULL(i)))
+			continue;
+		b->dst[i] = nacre_alloc_leaf(vma, start + i * PAGE_SIZE,
+					     &b->reused[i], i ? NACRE_SPEC_GFP : GFP_KERNEL);
+		if (!b->dst[i])
+			break;
+	}
+	nr = i;
+	if (!nr)
+		goto out;
+	pte = pte_offset_map_lock(mm, pmd, start, &ptl);
+	if (!pte)
+		goto out;
+	if (!pte_none(ptep_get(pte)) || check_stable_address_space(mm))
+		goto unlock;
+	for (i = 0; i < nr; i++) {
+		unsigned long addr = start + i * PAGE_SIZE;
+		pte_t entry;
+
+		if (!b->dst[i] || !pte_none(ptep_get(pte + i)))
+			continue;
+		entry = pte_sw_mkyoung(mk_pte(&b->dst[i]->page, vma->vm_page_prot));
+		if (vma->vm_flags & VM_WRITE)
+			entry = pte_mkwrite(pte_mkdirty(entry), vma);
+		nacre_fault_add(b, i, mapped++, vma, addr, entry, NULL);
+		count_mthp_stat(0, MTHP_STAT_ANON_FAULT_ALLOC);
+	}
+	nacre_fault_commit(b, mapped, vma, start, pte, NULL);
+unlock:
+	pte_unmap_unlock(pte, ptl);
+out:
+	nacre_fault_batch_put(b, nr);
+	return !!mapped;
+}
+
+static struct page *nacre_filemap_source(struct nacre_fault_batch *b,
+		unsigned int i, struct address_space *mapping,
+		pgoff_t index, pgoff_t limit)
+{
+	struct folio *src = b->src[i];
+	struct page *page;
+
+	if (!b->dst[i] || !b->locked[b->owner[i]] || src->mapping != mapping ||
+	    !folio_test_uptodate(src) || index >= limit ||
+	    !folio_contains(src, index))
+		return NULL;
+	page = folio_page(src, index - src->index);
+	return PageHWPoison(page) ? NULL : page;
+}
+
+static vm_fault_t nacre_filemap_map_pages(struct vm_fault *vmf,
+					  pgoff_t first, pgoff_t last)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct mm_struct *mm = vma->vm_mm;
+	struct file *file = vma->vm_file;
+	struct address_space *mapping = file->f_mapping;
+	XA_STATE(xas, &mapping->i_pages, first);
+	unsigned long start = vmf->address - (vmf->pgoff - first) * PAGE_SIZE;
+	pgoff_t limit = DIV_ROUND_UP(i_size_read(mapping->host), PAGE_SIZE);
+	unsigned int i, nr, mapped = 0, hits = 0, miss;
+	struct nacre_fault_batch *b;
+	struct page *fault_page;
+	vm_fault_t ret = 0;
+	pte_t *pte;
+	u64 empty_mask;
+
+	if (first >= limit || check_stable_address_space(mm))
+		return 0;
+	ret = vmf_anon_prepare(vmf);
+	if (ret)
+		return ret;
+	nr = min_t(pgoff_t, min(last, limit - 1) - first + 1, NACRE_PTP_BATCH_MAX);
+	empty_mask = pmd_none(*vmf->pmd) ? GENMASK_ULL(nr - 1, 0) :
+		nacre_empty_ptes(mm, vmf->pmd, start, nr, false);
+	if (!empty_mask)
+		return 0;
+	b = kzalloc(sizeof(*b), NACRE_SPEC_GFP);
+	if (!b)
+		return 0;
+
+	/* Pin each subpage's folio without holding locks across allocation. */
+	rcu_read_lock();
+	for (i = 0; i < nr; i++) {
+		struct folio *src;
+		unsigned long addr = start + i * PAGE_SIZE;
+
+		if (!(empty_mask & BIT_ULL(i)) ||
+		    !nacre_should_import_file_leaf(vma, addr, false, 1))
+			continue;
+		xas_set(&xas, first + i);
+		src = xas_load(&xas);
+		if (!src || xas_retry(&xas, src) || xa_is_value(src) ||
+		    folio_test_locked(src) || !folio_try_get(src))
+			continue;
+		if (src != xas_reload(&xas) || !folio_test_uptodate(src) ||
+		    folio_test_readahead(src)) {
+			folio_put(src);
+			continue;
+		}
+		b->src[i] = src;
+	}
+	rcu_read_unlock();
+
+	/* Reserve the faulting page before spending memcg budget on neighbors. */
+	unsigned int fault_idx = vmf->pgoff - first;
+
+	if (fault_idx >= nr || !b->src[fault_idx])
+		goto out;
+	b->dst[fault_idx] = nacre_alloc_leaf(vma, start + fault_idx * PAGE_SIZE,
+					     &b->reused[fault_idx], NACRE_SPEC_GFP);
+	if (!b->dst[fault_idx])
+		goto out;
+
+	for (i = 0; i < nr; i++) {
+		if (i == fault_idx || !b->src[i])
+			continue;
+		b->dst[i] = nacre_alloc_leaf(vma, start + i * PAGE_SIZE,
+					     &b->reused[i], NACRE_SPEC_GFP);
+		if (!b->dst[i])
+			break;
+	}
+
+	/* Only the first entry with a destination attempts the folio lock. */
+	for (i = 0; i < nr; i++) {
+		unsigned int j;
+
+		if (!b->dst[i])
+			continue;
+		for (j = 0; j < i && (!b->dst[j] || b->src[j] != b->src[i]); j++)
+			;
+		b->owner[i] = j;
+		if (j == i)
+			b->locked[i] = folio_trylock(b->src[i]);
+	}
+	if (pmd_none(*vmf->pmd) && vmf->prealloc_pte)
+		pmd_install(mm, vmf->pmd, &vmf->prealloc_pte);
+	pte = pte_offset_map_lock(mm, vmf->pmd, start, &vmf->ptl);
+	if (!pte)
+		goto out;
+	limit = DIV_ROUND_UP(i_size_read(mapping->host), PAGE_SIZE);
+	if (check_stable_address_space(mm))
+		goto unlock;
+
+	/* Validate the fault before adding any rmap or LRU entries. */
+	fault_page = nacre_filemap_source(b, fault_idx, mapping, vmf->pgoff, limit);
+	if (!fault_page || !pte_none(ptep_get(pte + fault_idx)))
+		goto unlock;
+
+	for (i = 0; i < nr; i++) {
+		struct folio *src = b->src[i];
+		unsigned long addr = start + i * PAGE_SIZE;
+		pgoff_t index = first + i;
+		struct page *page;
+		pte_t entry;
+
+		page = i == fault_idx ? fault_page :
+			nacre_filemap_source(b, i, mapping, index, limit);
+		if (!page)
+			continue;
+		if (!folio_test_workingset(src))
+			hits++;
+		if (!pte_none(ptep_get(pte + i)))
+			continue;
+		entry = mk_pte(&b->dst[i]->page, vma->vm_page_prot);
+		if (addr != vmf->address && arch_wants_old_prefaulted_pte())
+			entry = pte_mkold(entry);
+		else
+			entry = pte_sw_mkyoung(entry);
+		if (vmf_orig_pte_uffd_wp(vmf))
+			entry = pte_mkuffd_wp(entry);
+		nacre_fault_add(b, i, mapped++, vma, addr, entry, page);
+		if (addr == vmf->address)
+			ret = VM_FAULT_NOPAGE;
+	}
+	if (mapped)
+		nacre_fault_commit(b, mapped, vma, start, pte, vmf);
+unlock:
+	pte_unmap_unlock(pte, vmf->ptl);
+out:
+	nacre_fault_batch_put(b, nr);
+	miss = READ_ONCE(file->f_ra.mmap_miss);
+	WRITE_ONCE(file->f_ra.mmap_miss, miss - min(miss, hits));
 	return ret;
 }
 
@@ -5819,7 +6172,10 @@ static vm_fault_t do_fault_around(struct vm_fault *vmf)
 	pgoff_t vma_off = vmf->pgoff - vmf->vma->vm_pgoff;
 	pgoff_t from_pte, to_pte;
 	vm_fault_t ret;
+	bool import = nacre_should_import_file_leaf(vmf->vma, vmf->address, false, 1);
 
+	if (import)
+		nr_pages = min_t(pgoff_t, nr_pages, 4UL);
 	/* The PTE offset of the start address, clamped to the VMA. */
 	from_pte = max(ALIGN_DOWN(pte_off, nr_pages),
 		       pte_off - min(pte_off, vma_off));
@@ -5834,6 +6190,9 @@ static vm_fault_t do_fault_around(struct vm_fault *vmf)
 			return VM_FAULT_OOM;
 	}
 
+	if (import)
+		return nacre_filemap_map_pages(vmf, vmf->pgoff + from_pte - pte_off,
+					       vmf->pgoff + to_pte - pte_off);
 	rcu_read_lock();
 	ret = vmf->vma->vm_ops->map_pages(vmf,
 			vmf->pgoff + from_pte - pte_off,
@@ -5847,7 +6206,10 @@ static vm_fault_t do_fault_around(struct vm_fault *vmf)
 static inline bool should_fault_around(struct vm_fault *vmf)
 {
 	if (nacre_mm_private(vmf->vma->vm_mm) &&
-	    nacre_addr_in_protected_user_leaf_range(vmf->address))
+	    nacre_addr_in_protected_user_leaf_range(vmf->address) &&
+	    (!nacre_should_import_file_leaf(vmf->vma, vmf->address, false, 1) ||
+	     (vmf->flags & FAULT_FLAG_WRITE) || !vmf->vma->vm_ops ||
+	     vmf->vma->vm_ops->map_pages != filemap_map_pages))
 		return false;
 
 	/* No ->map_pages?  No way to fault around... */
@@ -5864,7 +6226,9 @@ static inline bool should_fault_around(struct vm_fault *vmf)
 static vm_fault_t do_read_fault(struct vm_fault *vmf)
 {
 	vm_fault_t ret = 0;
-	struct folio *folio;
+	struct folio *folio, *dst = NULL;
+	struct vm_area_struct *vma = vmf->vma;
+	bool reused = false;
 
 	/*
 	 * Let's call ->map_pages() first and use ->fault() as fallback
@@ -5881,15 +6245,28 @@ static vm_fault_t do_read_fault(struct vm_fault *vmf)
 	if (ret)
 		return ret;
 
+	/* Allocate and charge before __do_fault locks the source folio. */
+	if (nacre_should_import_file_leaf(vma, vmf->address, false, 1)) {
+		ret = vmf_anon_prepare(vmf);
+		if (ret)
+			return ret;
+		dst = nacre_alloc_leaf(vma, vmf->address, &reused, GFP_KERNEL);
+		if (!dst)
+			return VM_FAULT_OOM;
+	}
+
 	ret = __do_fault(vmf);
 	if (unlikely(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY)))
-		return ret;
+		goto out;
 
-	ret |= finish_fault(vmf);
+	ret |= __finish_fault(vmf, &dst, reused);
 	folio = page_folio(vmf->page);
 	folio_unlock(folio);
 	if (unlikely(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY)))
 		folio_put(folio);
+out:
+	if (dst)
+		folio_put(dst);
 	return ret;
 }
 

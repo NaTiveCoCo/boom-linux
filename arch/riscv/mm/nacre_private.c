@@ -44,32 +44,88 @@ void nacre_private_released(unsigned long old, unsigned long retired)
 	}
 }
 
-void nacre_private_claim(struct mm_struct *mm, void *slot, unsigned long value,
-			 unsigned long source, unsigned long op)
+static bool nacre_claim_reuses(unsigned long op)
 {
-	struct page *page = pfn_to_page(pte_pfn(__pte(value)));
-	struct sbiret ret;
-	unsigned long old = READ_ONCE(*(unsigned long *)slot);
-	BUG_ON(!nacre_mm_managed(mm) || !nacre_ptp_contains(slot) ||
-	       PageCompound(page) || PageReserved(page) ||
+	return op == NACRE_LEAF_REUSE_CLEAN || op == NACRE_LEAF_COPY_REUSE;
+}
+
+static void nacre_claim_pin(struct page *page, unsigned long op)
+{
+	BUG_ON(PageCompound(page) || PageReserved(page) ||
 	       is_zero_pfn(page_to_pfn(page)));
-	if (op == NACRE_LEAF_REUSE_CLEAN) {
+	if (nacre_claim_reuses(op)) {
 		BUG_ON(!PageNacre(page) || page->private != NACRE_CLEAN_POOL_MAGIC);
-		page->private = 0;
 	} else {
 		BUG_ON(PageNacre(page));
 		SetPageNacre(page);
 	}
 	/* The extra reference also defeats refcount-based migration freeze. */
 	get_page(page);
+}
+
+static DEFINE_PER_CPU_PAGE_ALIGNED(struct nacre_ptp_claim_batch, nacre_claim_batch);
+static DEFINE_PER_CPU(bool, nacre_claim_active);
+
+void nacre_private_claim_batch(struct mm_struct *mm, pte_t *l0_base,
+		struct page **pages, const unsigned short *indices,
+		const unsigned short *ops, const unsigned long *values,
+		const unsigned long *sources, unsigned long count)
+{
+	struct nacre_ptp_claim_batch *batch;
+	unsigned long i, reused = 0;
+	struct sbiret ret;
+	bool *active;
+
+	BUG_ON(in_interrupt() || (IS_ENABLED(CONFIG_PREEMPT_COUNT) && !in_atomic()) ||
+	       !nacre_mm_managed(mm) || !nacre_ptp_contains(l0_base) ||
+	       !PAGE_ALIGNED(l0_base) || virt_to_ptdesc(l0_base)->pt_mm != mm ||
+	       !count || count > NACRE_PTP_BATCH_MAX);
+	active = this_cpu_ptr(&nacre_claim_active);
+	BUG_ON(*active);
+	*active = true;
+	batch = this_cpu_ptr(&nacre_claim_batch);
+	batch->count = count;
+	for (i = 0; i < count; i++) {
+		BUG_ON(indices[i] >= PTRS_PER_PTE ||
+		       page_to_pfn(pages[i]) != pte_pfn(__pte(values[i])));
+		nacre_claim_pin(pages[i], ops[i]);
+		batch->entries[i] = (struct nacre_ptp_claim_entry) {
+			.index = indices[i], .op = ops[i],
+			.value = values[i], .source = sources[i],
+		};
+	}
+	ret = sbi_ecall(NACRE_SBI_REGISTER_EXT, NACRE_LEAF_CLAIM_BATCH,
+			__pa(mm->pgd), __pa(l0_base), per_cpu_ptr_to_phys(batch),
+			count, 0, 0);
+	BUG_ON(ret.error || ret.value);
+	for (i = 0; i < count; i++) {
+		if (nacre_claim_reuses(ops[i])) {
+			pages[i]->private = 0;
+			reused++;
+		}
+	}
+	nacre_clean_pool_release(reused);
+	*active = false;
+}
+
+void nacre_private_claim(struct mm_struct *mm, void *slot, unsigned long value,
+			 unsigned long source, unsigned long op)
+{
+	struct page *page = pfn_to_page(pte_pfn(__pte(value)));
+	struct sbiret ret;
+	unsigned long old = READ_ONCE(*(unsigned long *)slot);
+	BUG_ON(!nacre_mm_managed(mm) || !nacre_ptp_contains(slot));
+	nacre_claim_pin(page, op);
 	ret = sbi_ecall(NACRE_SBI_REGISTER_EXT, 13, __pa(mm->pgd), __pa(slot),
 			value, source, op, 0);
 	if (ret.error) {
 		panic("NACRE private claim protocol error=%ld root=%lx slot=%lx value=%lx source=%lx op=%lu",
 		      ret.error, __pa(mm->pgd), __pa(slot), value, source, op);
 	}
-	if (op == NACRE_LEAF_REUSE_CLEAN)
+	if (nacre_claim_reuses(op)) {
+		page->private = 0;
 		nacre_clean_pool_release(1);
+	}
 	if (op == NACRE_LEAF_COW_REPLACE)
 		nacre_private_released(old, ret.value);
 	else
