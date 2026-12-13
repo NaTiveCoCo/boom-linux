@@ -1,3 +1,6 @@
+#ifdef NACRE_PROFILE
+#include <asm/nacre_profile.h>
+#endif
 // SPDX-License-Identifier: GPL-2.0-only
 /* Linux owns allocation/accounting; M owns private data and PTE commits. */
 #include <linux/mm.h>
@@ -102,6 +105,10 @@ static int candidate(pte_t *slot, unsigned long addr, unsigned long end,
 
 static int take_vma(struct vm_area_struct *vma)
 {
+#ifdef NACRE_PROFILE
+    NACRE_S_TIMER(take_vma_cyc, true);
+    nacre_prof_add(&nacre_s_prof.take_vma_cnt, 1);
+#endif
 	const struct mm_walk_ops ops = { .pte_entry = candidate, .walk_lock = PGWALK_WRLOCK };
 	struct mm_struct *mm = vma->vm_mm;
 	unsigned long addr = vma->vm_start;
@@ -159,6 +166,9 @@ static int take_vma(struct vm_area_struct *vma)
 			}
 			inc_mm_counter(mm, MM_ANONPAGES);
 		}
+#ifdef NACRE_PROFILE
+        nacre_prof_add(&nacre_s_prof.take_vma_pages, 1);
+#endif
 		/* Preserve resident PROT_NONE without exposing a normal-tag alias. */
 		rc = 0;
 		if (resident_protnone(t.pte)) {
@@ -188,6 +198,9 @@ int nacre_private_prepare(struct mm_struct *mm)
 		return rc;
 	BUG_ON(mm->context.nacre_private);
 	mm->context.nacre_private = 1;
+#ifdef NACRE_PROFILE
+    nacre_prof_mm_acquire(mm);
+#endif
 	for_each_vma(vmi, vma) {
 		if (vma->vm_start == NACRE_AGENT_VA_BASE || nacre_buffer_vma(vma))
 			continue;

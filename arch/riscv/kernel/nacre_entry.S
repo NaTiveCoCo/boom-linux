@@ -23,7 +23,7 @@ SYM_CODE_START(nacre_exec_handoff_asm)
     seqz a7, a7
 	li t0, NACRE_HANDOFF
 	REG_S t0, 0(t2)
-	/* No C, logging or SBI calls are permitted after syscall exit. */
+	/* No C, logging or SBI calls are permitted from this assembly handoff onward. */
 	.globl nacre_register_enter
 nacre_register_enter:
 	/* Clear any LR reservation, writing back the unchanged application EPC. */

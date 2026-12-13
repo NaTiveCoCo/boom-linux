@@ -1,3 +1,6 @@
+#ifdef NACRE_PROFILE
+#include <asm/nacre_profile.h>
+#endif
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/export.h>
 #include <linux/hardirq.h>
@@ -88,6 +91,9 @@ int nacre_mm_init(struct mm_struct *mm, bool fork)
                         __pa(mm->pgd), fork ? 0 : task_pid_vnr(current), 0, 0, 0, 0).error);
         /* Exec constructs new public ELF pages, then seals them before AS entry. */
         mm->context.nacre_private = fork;
+#ifdef NACRE_PROFILE
+        if (fork) nacre_prof_mm_acquire(mm);
+#endif
     }
     nacre_mm_started();
     return 0;
@@ -100,6 +106,9 @@ void nacre_mm_discard(struct mm_struct *mm)
     unsigned long run = nacre_shmem_run(mm);
     BUG_ON(sbi_ecall(NACRE_SBI_REGISTER_EXT, 0x42, __pa(mm->pgd), 0, 0, 0, 0, 0).error);
     nacre_shmem_run_cleanup(run);
+#ifdef NACRE_PROFILE
+    nacre_prof_mm_release(mm);
+#endif
 }
 
 struct ptdesc *nacre_ptp_alloc(struct mm_struct *mm, unsigned int level)
@@ -326,6 +335,10 @@ void nacre_root_retire(struct mm_struct *mm)
 	checked(ROOT_RETIRE, __pa(mm->pgd), 0, 0, 0);
 	nacre_shmem_run_cleanup(run);
 	mm->context.nacre_prepared = 0;
+#ifdef NACRE_PROFILE
+    BUG_ON(!nacre_mm_private(mm));
+    nacre_prof_mm_release(mm);
+#endif
 	asm volatile(".global nacre_root_retired\nnacre_root_retired: nop" ::: "memory");
 }
 

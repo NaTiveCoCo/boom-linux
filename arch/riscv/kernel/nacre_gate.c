@@ -1,3 +1,6 @@
+#ifdef NACRE_PROFILE
+#include <asm/nacre_profile.h>
+#endif
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/entry-common.h>
 #include <linux/mm.h>
@@ -129,6 +132,9 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
                                           unsigned long count)
 {
 	instrumentation_begin();
+#ifdef NACRE_PROFILE
+    nacre_prof_gate_begin();
+#endif
 	BUG_ON(current->thread.nacre_flag != NACRE_HANDOFF ||
 	       current->thread.nacre_cid != cid || current->pid != pid ||
 	       regs != current_pt_regs());
@@ -514,7 +520,13 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
     switch (regs->cause) {
 	case CAUSE_IRQ_FLAG | IRQ_S_TIMER:
 		/* do_irq acknowledges/rearms the timer before irqentry_exit. */
-		do_irq(regs);
+		#ifdef NACRE_PROFILE
+            nacre_prof_gate_sub_begin(4);
+#endif
+            do_irq(regs);
+#ifdef NACRE_PROFILE
+            nacre_prof_gate_sub_end();
+#endif
 		break;
 	case EXC_SYSCALL:
         if (kind == NACRE_GATE_FD_PRECHECK) {
@@ -527,7 +539,13 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
             syscall_exit_to_user_mode(regs);
         } else if (kind == NACRE_GATE_USER_ACCESS) {
             syscall_enter_from_user_mode(regs, -1);
+            #ifdef NACRE_PROFILE
+            nacre_prof_gate_sub_begin(3);
+#endif
             regs->a0 = nacre_user_access(value, buffer);
+#ifdef NACRE_PROFILE
+            nacre_prof_gate_sub_end();
+#endif
             syscall_exit_to_user_mode(regs);
         } else if (kind == NACRE_GATE_BUFFER_GROW) {
             syscall_enter_from_user_mode(regs, -1);
@@ -537,7 +555,13 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
         else {
             BUG_ON(current->thread.nacre_grant_active);
             if (grant) current->thread.nacre_grant_active = 1;
+            #ifdef NACRE_PROFILE
+            nacre_prof_gate_sub_begin(1);
+#endif
             do_trap_ecall_u(regs);
+#ifdef NACRE_PROFILE
+            nacre_prof_gate_sub_end();
+#endif
             current->thread.nacre_grant_active = 0;
             nacre_signal_restart(regs);
         }
@@ -545,7 +569,13 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
 	case EXC_INST_PAGE_FAULT:
 	case EXC_LOAD_PAGE_FAULT:
 	case EXC_STORE_PAGE_FAULT:
-		do_page_fault(regs);
+		#ifdef NACRE_PROFILE
+            nacre_prof_gate_sub_begin(2);
+#endif
+            do_page_fault(regs);
+#ifdef NACRE_PROFILE
+            nacre_prof_gate_sub_end();
+#endif
 		break;
 	default:
 		instrumentation_begin();
@@ -563,6 +593,9 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
     }
 #ifdef CONFIG_NACRE_M_TRAP
     nacre_m_gate_switch();
+#endif
+#ifdef NACRE_PROFILE
+    nacre_prof_gate_end();
 #endif
     /* Ordinary returns restore AS-owned task metadata; END publishes M updates. */
     instrumentation_end();

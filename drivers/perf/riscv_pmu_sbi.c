@@ -814,7 +814,11 @@ static inline void pmu_sbi_stop_all(struct riscv_pmu *pmu)
 	 * which may include counters that are not enabled yet.
 	 */
 	sbi_ecall(SBI_EXT_PMU, SBI_EXT_PMU_COUNTER_STOP,
+#ifdef NACRE_PROFILE
+                  0, pmu->cmask & ~5UL, SBI_PMU_STOP_FLAG_RESET, 0, 0, 0);
+#else
 		  0, pmu->cmask, SBI_PMU_STOP_FLAG_RESET, 0, 0, 0);
+#endif
 }
 
 static inline void pmu_sbi_stop_hw_ctrs(struct riscv_pmu *pmu)
@@ -1062,13 +1066,26 @@ static int pmu_sbi_starting_cpu(unsigned int cpu, struct hlist_node *node)
 	 * We keep enabling userspace access to CYCLE, TIME and INSTRET via the
 	 * legacy option but that will be removed in the future.
 	 */
+#ifdef NACRE_PROFILE
+    csr_write(CSR_SCOUNTEREN, 0x7);
+#else
 	if (sysctl_perf_user_access == SYSCTL_LEGACY)
 		csr_write(CSR_SCOUNTEREN, 0x7);
 	else
 		csr_write(CSR_SCOUNTEREN, 0x2);
+#endif
 
 	/* Stop all the counters so that they can be enabled from perf */
 	pmu_sbi_stop_all(pmu);
+#ifdef NACRE_PROFILE
+    {
+        unsigned long c0 = csr_read(CSR_CYCLE), c1;
+        asm volatile(".rept 32; nop; .endr" ::: "memory");
+        c1 = csr_read(CSR_CYCLE);
+        BUG_ON(c1 <= c0);
+        pr_info("NACRE_PROF_COUNTER_OK cpu=%u c0=%lu c1=%lu\n", cpu, c0, c1);
+    }
+#endif
 
 	if (riscv_pmu_use_irq) {
 		cpu_hw_evt->irq = riscv_pmu_irq;
@@ -1289,10 +1306,14 @@ static void pmu_sbi_event_unmapped(struct perf_event *event, struct mm_struct *m
 
 static void riscv_pmu_update_counter_access(void *info)
 {
+#ifdef NACRE_PROFILE
+    csr_write(CSR_SCOUNTEREN, 0x7);
+#else
 	if (sysctl_perf_user_access == SYSCTL_LEGACY)
 		csr_write(CSR_SCOUNTEREN, 0x7);
 	else
 		csr_write(CSR_SCOUNTEREN, 0x2);
+#endif
 }
 
 static int riscv_pmu_proc_user_access_handler(const struct ctl_table *table,

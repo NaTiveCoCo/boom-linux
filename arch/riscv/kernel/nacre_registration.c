@@ -1,3 +1,6 @@
+#ifdef NACRE_PROFILE
+#include <asm/nacre_profile.h>
+#endif
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/binfmts.h>
 #include <linux/entry-common.h>
@@ -179,6 +182,11 @@ void noinstr __noreturn nacre_exec_handoff(void)
 	instrumentation_end();
 	/* Pending signals are normal exec races; the native exit path consumes them. */
 	syscall_exit_to_user_mode(regs);
+#ifdef NACRE_PROFILE
+	instrumentation_begin();
+	nacre_prof_gate_end();
+	instrumentation_end();
+#endif
 	asm volatile("mv a0, %0\n"
 		     "j nacre_exec_handoff_asm"
 		     : : "r"(regs) : "a0", "memory");

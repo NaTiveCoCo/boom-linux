@@ -1,3 +1,6 @@
+#ifdef NACRE_PROFILE
+#include <asm/nacre_profile.h>
+#endif
 // SPDX-License-Identifier: GPL-2.0
 /*
  *  mm/mprotect.c
@@ -96,6 +99,10 @@ static long change_pte_range(struct mmu_gather *tlb,
 	bool prot_numa = cp_flags & MM_CP_PROT_NUMA;
 	bool uffd_wp = cp_flags & MM_CP_UFFD_WP;
 	bool uffd_wp_resolve = cp_flags & MM_CP_UFFD_WP_RESOLVE;
+#ifdef NACRE_PROFILE
+    NACRE_S_TIMER(mprot_cyc, nacre_mm_private(vma->vm_mm));
+    if (nacre_mm_private(vma->vm_mm)) nacre_prof_add(&nacre_s_prof.mprot_cnt, 1);
+#endif
 
 	tlb_change_page_size(tlb, PAGE_SIZE);
 	pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
@@ -292,6 +299,9 @@ static long change_pte_range(struct mmu_gather *tlb,
 	arch_leave_lazy_mmu_mode();
 	pte_unmap_unlock(pte - 1, ptl);
 
+#ifdef NACRE_PROFILE
+    if (nacre_mm_private(vma->vm_mm)) nacre_prof_add(&nacre_s_prof.mprot_pages, pages);
+#endif
 	return pages;
 }
 

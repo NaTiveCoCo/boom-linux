@@ -1,3 +1,6 @@
+#ifdef NACRE_PROFILE
+#include <asm/nacre_profile.h>
+#endif
 // SPDX-License-Identifier: GPL-2.0-only
 /* Native task/mm ownership with private copy and child context owned by M/AS. */
 #include <linux/entry-common.h>
@@ -42,6 +45,12 @@ void nacre_fork_publish(struct task_struct *child)
     VMA_ITERATOR(vmi, mm, 0);
     unsigned long address = 0, capacity = 0, limit = 0, flags;
     bool thread = mm == current->mm;
+#ifdef NACRE_PROFILE
+    /* copy_thread inherits thread_struct, but the child has no active gate. */
+    child->thread.nacre_prof_gate_start = 0;
+    child->thread.nacre_prof_sub_start = 0;
+    child->thread.nacre_prof_sub_kind = 0;
+#endif
     if (thread) nacre_buffer_thread_prepare(child);
     mmap_read_lock(mm);
     for_each_vma(vmi, vma)

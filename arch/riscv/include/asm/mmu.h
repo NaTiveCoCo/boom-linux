@@ -22,6 +22,9 @@ typedef struct {
 	unsigned long nacre_prepared;
 	/* Private takeover has started; also survives partial exec failure. */
 	unsigned long nacre_private;
+#ifdef NACRE_PROFILE
+	bool nacre_prof_active;
+#endif
 #ifdef CONFIG_SMP
 	/* A local icache flush is needed before user execution can resume. */
 	cpumask_t icache_stale_mask;

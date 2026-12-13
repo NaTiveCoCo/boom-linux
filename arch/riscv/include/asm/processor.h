@@ -103,6 +103,11 @@ struct thread_struct {
 	struct __riscv_d_ext_state fstate;
 
 	/* NACRE task registration and runtime state. */
+#ifdef NACRE_PROFILE
+    unsigned long nacre_prof_gate_start;
+    unsigned long nacre_prof_sub_start;
+    unsigned int nacre_prof_sub_kind;
+#endif
 	unsigned long nacre_flag;
 	unsigned long nacre_cid;
 	unsigned long nacre_entry;

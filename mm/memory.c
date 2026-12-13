@@ -1,3 +1,6 @@
+#ifdef NACRE_PROFILE
+#include <asm/nacre_profile.h>
+#endif
 
 // SPDX-License-Identifier: GPL-2.0-only
 /*
@@ -1153,6 +1156,10 @@ copy_pte_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
 	struct folio *prealloc = NULL;
 	int nr;
 	bool nacre_batch;
+#ifdef NACRE_PROFILE
+    NACRE_S_TIMER(fork_mm_cyc, nacre_mm_private(src_mm));
+    if (nacre_mm_private(src_mm)) nacre_prof_add(&nacre_s_prof.fork_mm_cnt, 1);
+#endif
 
 again:
 	progress = 0;
@@ -1945,6 +1952,10 @@ static unsigned long zap_pte_range(struct mmu_gather *tlb,
 {
 	bool force_flush = false, force_break = false;
 	struct mm_struct *mm = tlb->mm;
+#ifdef NACRE_PROFILE
+    NACRE_S_TIMER(zap_mm_cyc, nacre_mm_private(mm));
+    if (nacre_mm_private(mm)) nacre_prof_add(&nacre_s_prof.zap_mm_cnt, 1);
+#endif
 	int rss[NR_MM_COUNTERS];
 	spinlock_t *ptl;
 	pte_t *start_pte;
@@ -5251,7 +5262,15 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	if (ret)
 		return ret;
 	/* Returns NULL on OOM or ERR_PTR(-EAGAIN) if we must retry the fault */
+#ifdef NACRE_PROFILE
+    {
+        NACRE_S_TIMER(s_anon_zero_cyc, nacre_mm_private(vma->vm_mm));
+        if (nacre_mm_private(vma->vm_mm)) nacre_prof_add(&nacre_s_prof.s_anon_zero_cnt, 1);
+#endif
 	folio = alloc_anon_folio(vmf);
+#ifdef NACRE_PROFILE
+    }
+#endif
 	if (IS_ERR(folio))
 		return 0;
 	if (!folio)

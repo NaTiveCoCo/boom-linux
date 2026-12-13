@@ -89,6 +89,9 @@
 #undef CREATE_TRACE_POINTS
 
 #include "sched.h"
+#ifdef NACRE_PROFILE
+#include <asm/nacre_profile.h>
+#endif
 #include "stats.h"
 
 #include "autogroup.h"
@@ -5231,6 +5234,10 @@ static struct rq *finish_task_switch(struct task_struct *prev)
 	}
 
 	if (unlikely(prev_state == TASK_DEAD)) {
+#ifdef NACRE_PROFILE
+		/* Include exit_mm and the lazy-mm drop above in the final gate. */
+		nacre_prof_task_gate_end(prev);
+#endif
 		if (prev->sched_class->task_dead)
 			prev->sched_class->task_dead(prev);
 
