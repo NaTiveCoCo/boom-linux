@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Single hart: local IRQ exclusion serializes all pool transitions. */
+#include <linux/mm.h>
+#include <linux/shrinker.h>
+#include <linux/swap.h>
+#include <linux/workqueue.h>
+#include <asm/nacre_ptp.h>
+#include <asm/nacre_registration.h>
+#include <asm/sbi.h>
+
+#define NACRE_CLEAN_POOL_MAX 1024UL
+
+static LIST_HEAD(nacre_clean_pool);
+static unsigned long nacre_clean_pool_count, nacre_clean_pool_inflight;
+static unsigned long private_mms;
+static unsigned long drain_pfns[NACRE_PTP_BATCH_MAX] __aligned(PAGE_SIZE);
+
+void nacre_clean_pool_mm_get(void)
+{
+	unsigned long flags;
+
+	local_irq_save(flags);
+	BUG_ON(private_mms == ULONG_MAX);
+	private_mms++;
+	local_irq_restore(flags);
+}
+
+unsigned long nacre_clean_pool_reserve(unsigned long count)
+{
+	unsigned long flags, used;
+
+	local_irq_save(flags);
+	used = nacre_clean_pool_count + nacre_clean_pool_inflight;
+	BUG_ON(!private_mms || used > NACRE_CLEAN_POOL_MAX);
+	count = min(count, NACRE_CLEAN_POOL_MAX - used);
+	nacre_clean_pool_inflight += count;
+	local_irq_restore(flags);
+	return count;
+}
+
+void nacre_clean_pool_release(unsigned long count)
+{
+	unsigned long flags;
+
+	local_irq_save(flags);
+	BUG_ON(count > nacre_clean_pool_inflight);
+	nacre_clean_pool_inflight -= count;
+	local_irq_restore(flags);
+}
+
+static struct page *take_page(void)
+{
+	struct page *page;
+
+	BUG_ON(!nacre_clean_pool_count || list_empty(&nacre_clean_pool));
+	page = list_first_entry(&nacre_clean_pool, struct page, lru);
+	BUG_ON(!PageNacre(page) || PageCompound(page) || page_count(page) != 1 ||
+	       page->private != NACRE_CLEAN_POOL_MAGIC);
+	list_del_init(&page->lru);
+	nacre_clean_pool_count--;
+	return page;
+}
+
+struct folio *nacre_clean_pool_pop(void)
+{
+	unsigned long flags;
+	struct folio *folio = NULL;
+
+	local_irq_save(flags);
+	if (nacre_clean_pool_count) {
+		/* Keep the reservation and magic through charge and fault retries.
+		 * Only a successful claim consumes the reservation.
+		 */
+		folio = page_folio(take_page());
+		nacre_clean_pool_inflight++;
+	}
+	local_irq_restore(flags);
+	return folio;
+}
+
+static unsigned long nacre_clean_pool_drain(unsigned long limit)
+{
+	unsigned long flags, done = 0;
+
+	BUG_ON(in_interrupt() || irqs_disabled());
+	while (done < limit) {
+		struct page *pages[NACRE_PTP_BATCH_MAX];
+		unsigned long nr;
+		struct sbiret ret;
+
+		local_irq_save(flags);
+		nr = min3(limit - done, nacre_clean_pool_count, ARRAY_SIZE(drain_pfns));
+		if (!nr) {
+			local_irq_restore(flags);
+			break;
+		}
+		for (unsigned long i = 0; i < nr; i++) {
+			pages[i] = take_page();
+			drain_pfns[i] = page_to_pfn(pages[i]);
+		}
+		ret = sbi_ecall(NACRE_SBI_REGISTER_EXT, NACRE_POOL_DRAIN,
+				__pa(drain_pfns), nr, 0, 0, 0, 0);
+		BUG_ON(ret.error || ret.value);
+		for (unsigned long i = 0; i < nr; i++) {
+			ClearPageNacre(pages[i]);
+			pages[i]->private = 0;
+		}
+		local_irq_restore(flags);
+		for (unsigned long i = 0; i < nr; i++)
+			put_page(pages[i]);
+		done += nr;
+	}
+	return done;
+}
+
+static void nacre_clean_pool_drain_all(void)
+{
+	lru_add_drain();
+	nacre_clean_pool_drain(NACRE_CLEAN_POOL_MAX);
+}
+
+static void drain_idle(struct work_struct *work)
+{
+	if (!READ_ONCE(private_mms))
+		nacre_clean_pool_drain_all();
+}
+static DECLARE_WORK(idle_work, drain_idle);
+
+void nacre_clean_pool_mm_put(void)
+{
+	unsigned long flags;
+	bool last;
+
+	local_irq_save(flags);
+	BUG_ON(!private_mms);
+	last = !--private_mms;
+	local_irq_restore(flags);
+	if (last)
+		nacre_clean_pool_drain_all();
+}
+
+void nacre_clean_pool_stash(struct page *page)
+{
+	unsigned long flags;
+
+	local_irq_save(flags);
+	BUG_ON(!nacre_clean_pool_inflight || nacre_clean_pool_count >= NACRE_CLEAN_POOL_MAX);
+	nacre_clean_pool_inflight--;
+	list_add(&page->lru, &nacre_clean_pool);
+	nacre_clean_pool_count++;
+	/* A delayed final put can run in IRQ context after exit_mmap. */
+	if (!private_mms)
+		schedule_work(&idle_work);
+	local_irq_restore(flags);
+}
+
+static unsigned long pool_count(struct shrinker *s, struct shrink_control *sc)
+{
+	return READ_ONCE(nacre_clean_pool_count) ?: SHRINK_EMPTY;
+}
+
+static unsigned long pool_scan(struct shrinker *s, struct shrink_control *sc)
+{
+	return nacre_clean_pool_drain(sc->nr_to_scan);
+}
+
+static int __init pool_init(void)
+{
+	struct shrinker *s = shrinker_alloc(0, "nacre-clean");
+
+	BUG_ON(!s);
+	s->count_objects = pool_count;
+	s->scan_objects = pool_scan;
+	s->batch = NACRE_PTP_BATCH_MAX;
+	shrinker_register(s);
+	return 0;
+}
+late_initcall(pool_init);

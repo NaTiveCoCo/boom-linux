@@ -1895,7 +1895,7 @@ static int nacre_zap_private_batch(struct mmu_gather *tlb,
 	unsigned short indices[NACRE_PTP_BATCH_MAX];
 	unsigned int count = 0, max_count, max_span, offset;
 	unsigned int base_idx = pte_index(addr);
-	unsigned long retired;
+	unsigned long retired, pooled, budget;
 
 	if (!nacre_ptp_contains(pte) || tlb->active->nr + 1 >= tlb->active->max)
 		return 0;
@@ -1926,9 +1926,21 @@ static int nacre_zap_private_batch(struct mmu_gather *tlb,
 	}
 	if (!count)
 		return 0;
-	retired = nacre_ptp_zap_batch(tlb->mm, pte, indices, count);
-	for (unsigned int i = 0; i < count; i++)
-		nacre_private_released(pte_val(old[i]), (retired >> i) & 1);
+	budget = vma_is_anonymous(vma) ? nacre_clean_pool_reserve(count) : 0;
+	retired = nacre_ptp_zap_batch(tlb->mm, pte, indices, count, budget, &pooled);
+	nacre_clean_pool_release(budget - hweight_long(pooled));
+	for (unsigned int i = 0; i < count; i++) {
+		if (pooled & BIT(i)) {
+			struct page *page = pfn_to_page(pte_pfn(old[i]));
+
+			BUG_ON(!PageNacre(page) || PageCompound(page) ||
+			       !PageAnon(page) || page->private || page_count(page) < 2);
+			page->private = NACRE_CLEAN_POOL_MAGIC;
+			put_page(page);
+		} else {
+			nacre_private_released(pte_val(old[i]), (retired >> i) & 1);
+		}
+	}
 	for (unsigned int i = 0; i < count; i++) {
 		unsigned int off = indices[i] - base_idx;
 		struct page *page = pfn_to_page(pte_pfn(old[i]));
@@ -3767,7 +3779,8 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 			   nacre_should_install_private_leaf(vma, vmf->address) ||
 			   (pte_present(vmf->orig_pte) &&
 			    pte_nacre(vmf->orig_pte));
-	new_folio = folio_prealloc(mm, vma, vmf->address, pfn_is_zero);
+	new_folio = folio_prealloc(mm, vma, vmf->address,
+				   pfn_is_zero && !nacre_new_private);
 	if (!new_folio)
 		goto oom;
 
@@ -5120,6 +5133,14 @@ static bool pte_range_none(pte_t *pte, int nr_pages)
 static struct folio *alloc_anon_folio(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
+	bool need_zero = !nacre_should_install_private_leaf(vma, vmf->address);
+#ifdef NACRE_PROFILE
+	bool profile_zero = need_zero && nacre_mm_private(vma->vm_mm);
+	NACRE_S_TIMER(s_anon_zero_cyc, profile_zero);
+
+	if (profile_zero)
+		nacre_prof_add(&nacre_s_prof.s_anon_zero_cnt, 1);
+#endif
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 	unsigned long orders;
 	struct folio *folio;
@@ -5195,7 +5216,7 @@ next:
 
 fallback:
 #endif
-	return folio_prealloc(vma->vm_mm, vma, vmf->address, true);
+	return folio_prealloc(vma->vm_mm, vma, vmf->address, need_zero);
 }
 
 /*
@@ -5210,6 +5231,7 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	struct folio *folio;
 	vm_fault_t ret = 0;
 	int nr_pages = 1;
+	bool nacre_reused = false;
 	bool nacre_fresh_zero_leaf;
 	bool nacre_private_leaf;
 	pte_t entry;
@@ -5261,16 +5283,17 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	ret = vmf_anon_prepare(vmf);
 	if (ret)
 		return ret;
-	/* Returns NULL on OOM or ERR_PTR(-EAGAIN) if we must retry the fault */
-#ifdef NACRE_PROFILE
-    {
-        NACRE_S_TIMER(s_anon_zero_cyc, nacre_mm_private(vma->vm_mm));
-        if (nacre_mm_private(vma->vm_mm)) nacre_prof_add(&nacre_s_prof.s_anon_zero_cnt, 1);
-#endif
-	folio = alloc_anon_folio(vmf);
-#ifdef NACRE_PROFILE
-    }
-#endif
+	folio = nacre_fresh_zero_leaf ? nacre_clean_pool_pop() : NULL;
+	if (folio) {
+		nacre_reused = true;
+		if (mem_cgroup_charge(folio, vma->vm_mm, GFP_KERNEL)) {
+			folio_put(folio);
+			goto oom;
+		}
+		folio_throttle_swaprate(folio, GFP_KERNEL);
+	} else {
+		folio = alloc_anon_folio(vmf);
+	}
 	if (IS_ERR(folio))
 		return 0;
 	if (!folio)
@@ -5313,12 +5336,7 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 		return handle_userfault(vmf, VM_UFFD_MISSING);
 	}
 
-	if (unlikely(nacre_private_leaf && WARN_ON_ONCE(nr_pages != 1))) {
-		ret = VM_FAULT_SIGBUS;
-		goto release;
-	}
-	if (unlikely(nacre_private_leaf && !nacre_fresh_zero_leaf))
-		entry = pte_mknacre(entry);
+	BUG_ON(nacre_private_leaf && nr_pages != 1);
 
 	folio_ref_add(folio, nr_pages - 1);
 	add_mm_counter(vma->vm_mm, MM_ANONPAGES, nr_pages);
@@ -5330,7 +5348,8 @@ setpte:
 		entry = pte_mkuffd_wp(entry);
 	if (unlikely(nacre_fresh_zero_leaf)) {
 		page_table_check_ptes_set(vma->vm_mm, vmf->pte, entry, 1);
-		nacre_private_claim(vma->vm_mm, vmf->pte, pte_val(entry), 0, 1);
+		nacre_private_claim(vma->vm_mm, vmf->pte, pte_val(entry), 0,
+				    nacre_reused ? NACRE_LEAF_REUSE_CLEAN : NACRE_LEAF_ZERO);
 	} else {
 		set_ptes(vma->vm_mm, addr, vmf->pte, entry, nr_pages);
 	}

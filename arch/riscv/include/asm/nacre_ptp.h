@@ -7,6 +7,7 @@
 
 #define NACRE_PTP_FORK_BATCH 0x50
 #define NACRE_PTP_ZAP_BATCH  0x51
+#define NACRE_POOL_DRAIN     0x56
 #define NACRE_PTP_BATCH_MAX  64
 
 struct nacre_ptp_fork_batch {
@@ -18,6 +19,8 @@ struct nacre_ptp_fork_batch {
 
 struct nacre_ptp_zap_batch {
 	unsigned long count;
+	unsigned long pool_budget;
+	unsigned long pooled_mask;
 	unsigned short indices[NACRE_PTP_BATCH_MAX];
 };
 
@@ -31,6 +34,16 @@ struct page;
 /* Operation 3 was the retired eager fork copy. */
 #define NACRE_LEAF_COW_REPLACE 4
 #define NACRE_LEAF_SHARED_ZERO 5
+#define NACRE_LEAF_REUSE_CLEAN 7
+
+#define NACRE_CLEAN_POOL_MAGIC 0x4e414352504f4f4cUL
+void nacre_clean_pool_mm_get(void);
+void nacre_clean_pool_mm_put(void);
+unsigned long nacre_clean_pool_reserve(unsigned long count);
+void nacre_clean_pool_release(unsigned long count);
+void nacre_clean_pool_stash(struct page *page);
+struct folio *nacre_clean_pool_pop(void);
+
 void nacre_private_released(unsigned long old, unsigned long retired);
 int nacre_private_prepare(struct mm_struct *mm);
 int nacre_protnone_reserve(struct mm_struct *mm, unsigned long start, unsigned long end);
@@ -71,6 +84,7 @@ void nacre_ptp_fork_end(void);
 void nacre_ptp_fork_add(struct mm_struct *mm, unsigned long addr, void *slot,
 			unsigned long value, bool wrprotect);
 unsigned long nacre_ptp_zap_batch(struct mm_struct *mm, void *l0,
-				 const unsigned short *indices, unsigned long count);
+				 const unsigned short *indices, unsigned long count,
+				 unsigned long budget, unsigned long *pooled);
 unsigned long nacre_ptp_update(void *slot, unsigned long value, unsigned long op);
 #endif

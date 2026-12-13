@@ -51,19 +51,25 @@ void nacre_private_claim(struct mm_struct *mm, void *slot, unsigned long value,
 	struct sbiret ret;
 	unsigned long old = READ_ONCE(*(unsigned long *)slot);
 	BUG_ON(!nacre_mm_managed(mm) || !nacre_ptp_contains(slot) ||
-	       PageNacre(page) || PageCompound(page) || PageReserved(page) ||
+	       PageCompound(page) || PageReserved(page) ||
 	       is_zero_pfn(page_to_pfn(page)));
+	if (op == NACRE_LEAF_REUSE_CLEAN) {
+		BUG_ON(!PageNacre(page) || page->private != NACRE_CLEAN_POOL_MAGIC);
+		page->private = 0;
+	} else {
+		BUG_ON(PageNacre(page));
+		SetPageNacre(page);
+	}
 	/* The extra reference also defeats refcount-based migration freeze. */
 	get_page(page);
-	SetPageNacre(page);
 	ret = sbi_ecall(NACRE_SBI_REGISTER_EXT, 13, __pa(mm->pgd), __pa(slot),
 			value, source, op, 0);
 	if (ret.error) {
-		ClearPageNacre(page);
-		put_page(page);
 		panic("NACRE private claim protocol error=%ld root=%lx slot=%lx value=%lx source=%lx op=%lu",
 		      ret.error, __pa(mm->pgd), __pa(slot), value, source, op);
 	}
+	if (op == NACRE_LEAF_REUSE_CLEAN)
+		nacre_clean_pool_release(1);
 	if (op == NACRE_LEAF_COW_REPLACE)
 		nacre_private_released(old, ret.value);
 	else
@@ -198,6 +204,7 @@ int nacre_private_prepare(struct mm_struct *mm)
 		return rc;
 	BUG_ON(mm->context.nacre_private);
 	mm->context.nacre_private = 1;
+	nacre_clean_pool_mm_get();
 #ifdef NACRE_PROFILE
     nacre_prof_mm_acquire(mm);
 #endif

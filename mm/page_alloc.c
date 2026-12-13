@@ -56,6 +56,9 @@
 #include <linux/cacheinfo.h>
 #include <linux/pgalloc_tag.h>
 #include <asm/div64.h>
+#ifdef CONFIG_RISCV
+#include <asm/nacre_ptp.h>
+#endif
 #include "internal.h"
 #include "shuffle.h"
 #include "page_reporting.h"
@@ -1046,7 +1049,7 @@ __always_inline bool free_pages_prepare(struct page *page,
 {
 	int bad = 0;
 	bool skip_kasan_poison = should_skip_kasan_poison(page);
-	bool init = want_init_on_free();
+	bool init;
 	bool compound = PageCompound(page);
 	struct folio *folio = page_folio(page);
 
@@ -1071,6 +1074,26 @@ __always_inline bool free_pages_prepare(struct page *page,
 		zone_stat_mod_folio(folio, NR_MLOCK, -nr_pages);
 		count_vm_events(UNEVICTABLE_PGCLEARED, nr_pages);
 	}
+
+#ifdef CONFIG_RISCV
+	/* Both unref paths arrive uncharged. Keep allocator ownership until
+	 * M restores NORMAL. Poisoning and init-on-free must never run here.
+	 */
+	if (unlikely(PageNacre(page))) {
+		BUG_ON(order || compound || page->private != NACRE_CLEAN_POOL_MAGIC ||
+		       PageHWPoison(page) || (page->mapping && !PageAnon(page)));
+		if (PageAnon(page))
+			mod_mthp_stat(0, MTHP_STAT_NR_ANON, -1);
+		page->mapping = NULL;
+		BUG_ON(!page_expected_state(page, PAGE_FLAGS_CHECK_AT_FREE));
+		page_cpupid_reset_last(page);
+		page->flags &= ~(PAGE_FLAGS_CHECK_AT_PREP & ~BIT(PG_nacre));
+		set_page_count(page, 1);
+		nacre_clean_pool_stash(page);
+		return false;
+	}
+#endif
+	init = want_init_on_free();
 
 	if (unlikely(PageHWPoison(page)) && !order) {
 		/* Do not let hwpoison pages hit pcplists/buddy */

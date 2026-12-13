@@ -2016,6 +2016,9 @@ destroy:
 	__mt_destroy(&mm->mm_mt);
 	mmap_write_unlock(mm);
 	vm_unacct_memory(nr_accounted);
+	/* Last user, after mmu_gather and outside the mmap lock. */
+	if (nacre_mm_private(mm))
+		nacre_clean_pool_mm_put();
 }
 
 /* Insert vm structure into process list sorted by address

@@ -91,6 +91,8 @@ int nacre_mm_init(struct mm_struct *mm, bool fork)
                         __pa(mm->pgd), fork ? 0 : task_pid_vnr(current), 0, 0, 0, 0).error);
         /* Exec constructs new public ELF pages, then seals them before AS entry. */
         mm->context.nacre_private = fork;
+        if (fork)
+            nacre_clean_pool_mm_get();
 #ifdef NACRE_PROFILE
         if (fork) nacre_prof_mm_acquire(mm);
 #endif
@@ -299,7 +301,8 @@ void nacre_ptp_fork_add(struct mm_struct *mm, unsigned long addr, void *slot,
 }
 
 unsigned long nacre_ptp_zap_batch(struct mm_struct *mm, void *l0,
-				 const unsigned short *indices, unsigned long count)
+				 const unsigned short *indices, unsigned long count,
+				 unsigned long budget, unsigned long *pooled)
 {
 	struct nacre_ptp_zap_batch *batch;
 	bool *active;
@@ -312,11 +315,16 @@ unsigned long nacre_ptp_zap_batch(struct mm_struct *mm, void *l0,
 	batch = this_cpu_ptr(&nacre_zap_batch);
 	BUG_ON(*active);
 	*active = true;
+	BUG_ON(budget > count);
+	batch->pool_budget = budget;
+	batch->pooled_mask = 0;
 	batch->count = count;
 	memcpy(batch->indices, indices, count * sizeof(*indices));
 	retired = checked(NACRE_PTP_ZAP_BATCH, __pa(mm->pgd), __pa(l0) & PAGE_MASK,
 			  per_cpu_ptr_to_phys(batch), count);
-	BUG_ON(count < BITS_PER_LONG && (retired >> count));
+	*pooled = batch->pooled_mask;
+	BUG_ON((retired & *pooled) || hweight_long(*pooled) > budget ||
+	       (count < BITS_PER_LONG && ((retired | *pooled) >> count)));
 	*active = false;
 	return retired;
 }
@@ -345,7 +353,17 @@ void nacre_root_retire(struct mm_struct *mm)
 /* An exiting task may borrow a different active_mm after a normal reschedule. */
 unsigned long nacre_root_entry(struct mm_struct *mm, unsigned long addr)
 {
+	unsigned long satp, val;
+
 	BUG_ON(!nacre_mm_managed(mm) || !mm->context.nacre_prepared ||
 	       pgtable_l4_enabled || pgtable_l5_enabled || addr >= (1UL << 38));
+	preempt_disable();
+	satp = csr_read(CSR_SATP);
+	if ((satp >> 60) == 8 && (satp & SATP_PPN) == (__pa(mm->pgd) >> PAGE_SHIFT)) {
+		val = READ_ONCE(pgd_val(*pgd_offset(mm, addr)));
+		preempt_enable();
+		return val;
+	}
+	preempt_enable();
 	return checked(ROOT_READ, __pa(mm->pgd), addr >> 30, 0, 0);
 }
