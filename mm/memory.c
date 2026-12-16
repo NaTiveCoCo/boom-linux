@@ -6206,10 +6206,7 @@ static vm_fault_t do_fault_around(struct vm_fault *vmf)
 static inline bool should_fault_around(struct vm_fault *vmf)
 {
 	if (nacre_mm_private(vmf->vma->vm_mm) &&
-	    nacre_addr_in_protected_user_leaf_range(vmf->address) &&
-	    (!nacre_should_import_file_leaf(vmf->vma, vmf->address, false, 1) ||
-	     (vmf->flags & FAULT_FLAG_WRITE) || !vmf->vma->vm_ops ||
-	     vmf->vma->vm_ops->map_pages != filemap_map_pages))
+	    nacre_addr_in_protected_user_leaf_range(vmf->address))
 		return false;
 
 	/* No ->map_pages?  No way to fault around... */
