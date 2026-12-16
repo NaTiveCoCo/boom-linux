@@ -59,6 +59,7 @@ void nacre_clean_pool_mm_put(void);
 unsigned long nacre_clean_pool_reserve(unsigned long count);
 void nacre_clean_pool_release(unsigned long count);
 void nacre_clean_pool_stash(struct page *page);
+unsigned long nacre_clean_pool_avail(void);
 struct folio *nacre_clean_pool_pop(void);
 
 void nacre_private_released(unsigned long old, unsigned long retired);

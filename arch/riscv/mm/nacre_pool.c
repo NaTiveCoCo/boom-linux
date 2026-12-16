@@ -61,6 +61,11 @@ static struct page *take_page(void)
 	return page;
 }
 
+unsigned long nacre_clean_pool_avail(void)
+{
+	return READ_ONCE(nacre_clean_pool_count);
+}
+
 struct folio *nacre_clean_pool_pop(void)
 {
 	unsigned long flags;

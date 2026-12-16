@@ -5219,6 +5219,105 @@ fallback:
 	return folio_prealloc(vma->vm_mm, vma, vmf->address, need_zero);
 }
 
+#define NACRE_SPEC_GFP (GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN)
+#define NACRE_SEQ_ANON_MAX 8U
+static_assert(NACRE_SEQ_ANON_MAX <= NACRE_PTP_BATCH_MAX);
+
+/* A populated predecessor suggests a sequential fault. Only consume clean
+ * pages already available, and recheck the contiguous prefix after charging.
+ */
+static int nacre_try_seq_anon_batch(struct vm_fault *vmf, vm_fault_t *fault_ret)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct mm_struct *mm = vma->vm_mm;
+	unsigned long addr = vmf->address;
+	struct folio *dst[NACRE_SEQ_ANON_MAX];
+	struct page *pages[NACRE_SEQ_ANON_MAX];
+	unsigned short indices[NACRE_SEQ_ANON_MAX], ops[NACRE_SEQ_ANON_MAX];
+	unsigned long values[NACRE_SEQ_ANON_MAX], sources[NACRE_SEQ_ANON_MAX];
+	unsigned int limit, nr = 0, alloc_nr, mapped = 0, i;
+	spinlock_t *ptl;
+	pte_t *pte;
+
+	*fault_ret = 0;
+	pte = pte_offset_map_lock(mm, vmf->pmd, addr, &ptl);
+	if (!pte)
+		return 0;
+	if (pte_present(ptep_get(pte - 1))) {
+		limit = min_t(unsigned long, NACRE_SEQ_ANON_MAX, nacre_clean_pool_avail());
+		limit = min_t(unsigned long, limit, (vma->vm_end - addr) >> PAGE_SHIFT);
+		limit = min_t(unsigned long, limit, PTRS_PER_PTE - pte_index(addr));
+		while (nr < limit && pte_none(ptep_get(pte + nr)) &&
+		       nacre_should_install_private_leaf(vma, addr + nr * PAGE_SIZE))
+			nr++;
+	}
+	pte_unmap_unlock(pte, ptl);
+	if (nr <= 1)
+		return 0;
+
+	for (i = 0; i < nr; i++) {
+		struct folio *folio = nacre_clean_pool_pop();
+
+		if (!folio)
+			break;
+		if (mem_cgroup_charge(folio, mm, i ? NACRE_SPEC_GFP : GFP_KERNEL)) {
+			folio_put(folio);
+			if (i)
+				break;
+			*fault_ret = VM_FAULT_OOM;
+			return 1;
+		}
+		if (!i)
+			folio_throttle_swaprate(folio, GFP_KERNEL);
+		dst[i] = folio;
+	}
+	alloc_nr = i;
+	if (!alloc_nr)
+		return 0;
+
+	pte = pte_offset_map_lock(mm, vmf->pmd, addr, &ptl);
+	if (!pte)
+		goto release;
+	if (!pte_none(ptep_get(pte)))
+		goto unlock;
+	*fault_ret = check_stable_address_space(mm);
+	if (*fault_ret || userfaultfd_missing(vma))
+		goto unlock;
+
+	for (i = 0; i < alloc_nr; i++) {
+		unsigned long va = addr + i * PAGE_SIZE;
+		pte_t entry;
+
+		if (i && !pte_none(ptep_get(pte + i)))
+			break;
+		entry = pte_sw_mkyoung(mk_pte(&dst[i]->page, vma->vm_page_prot));
+		if (vma->vm_flags & VM_WRITE)
+			entry = pte_mkwrite(pte_mkdirty(entry), vma);
+		__folio_mark_uptodate(dst[i]);
+		folio_add_new_anon_rmap(dst[i], vma, va, RMAP_EXCLUSIVE);
+		folio_add_lru_vma(dst[i], vma);
+		page_table_check_ptes_set(mm, pte + i, entry, 1);
+		count_mthp_stat(0, MTHP_STAT_ANON_FAULT_ALLOC);
+		pages[i] = &dst[i]->page;
+		indices[i] = pte_index(va);
+		ops[i] = NACRE_LEAF_REUSE_CLEAN;
+		values[i] = pte_val(entry);
+		sources[i] = 0;
+	}
+	mapped = i;
+	nacre_private_claim_batch(mm, pte - pte_index(addr), pages, indices,
+				  ops, values, sources, mapped);
+	add_mm_counter(mm, MM_ANONPAGES, mapped);
+	for (i = 0; i < mapped; i++)
+		update_mmu_cache_range(vmf, vma, addr + i * PAGE_SIZE, pte + i, 1);
+unlock:
+	pte_unmap_unlock(pte, ptl);
+release:
+	for (i = mapped; i < alloc_nr; i++)
+		folio_put(dst[i]);
+	return mapped || *fault_ret;
+}
+
 /*
  * We enter with non-exclusive mmap_lock (to exclude vma changes,
  * but allow concurrent faults), and pte mapped but not yet locked.
@@ -5282,6 +5381,11 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	/* Allocate our own private page. */
 	ret = vmf_anon_prepare(vmf);
 	if (ret)
+		return ret;
+	if (nacre_fresh_zero_leaf && !userfaultfd_armed(vma) &&
+	    !vmf_orig_pte_uffd_wp(vmf) && addr > vma->vm_start &&
+	    pte_index(addr) && nacre_clean_pool_avail() >= 2 &&
+	    nacre_try_seq_anon_batch(vmf, &ret))
 		return ret;
 	folio = nacre_fresh_zero_leaf ? nacre_clean_pool_pop() : NULL;
 	if (folio) {
@@ -5522,8 +5626,6 @@ vm_fault_t do_set_pmd(struct vm_fault *vmf, struct page *page)
 	return VM_FAULT_FALLBACK;
 }
 #endif
-
-#define NACRE_SPEC_GFP (GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN)
 
 static struct folio *nacre_alloc_leaf(struct vm_area_struct *vma,
 				      unsigned long addr, bool *reused, gfp_t gfp)
