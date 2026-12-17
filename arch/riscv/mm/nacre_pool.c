@@ -8,7 +8,7 @@
 #include <asm/nacre_registration.h>
 #include <asm/sbi.h>
 
-#define NACRE_CLEAN_POOL_MAX 1024UL
+#define NACRE_CLEAN_POOL_MAX 4096UL
 
 static LIST_HEAD(nacre_clean_pool);
 static unsigned long nacre_clean_pool_count, nacre_clean_pool_inflight;
