@@ -38,6 +38,7 @@ void nacre_private_released(unsigned long old, unsigned long retired)
 	struct page *page = pfn_to_page(pte_pfn(__pte(old)));
 	BUG_ON(!pte_nacre(__pte(old)) || !PageNacre(page) || retired > 1);
 	if (retired) {
+		BUG_ON(page->private == NACRE_RO_CACHE_MAGIC);
 		ClearPageNacre(page);
 		/* The last PTE was revoked, fenced and scrubbed before NORMAL. */
 		put_page(page);
@@ -46,13 +47,19 @@ void nacre_private_released(unsigned long old, unsigned long retired)
 
 static bool nacre_claim_reuses(unsigned long op)
 {
-	return op == NACRE_LEAF_REUSE_CLEAN || op == NACRE_LEAF_COPY_REUSE;
+	return op == NACRE_LEAF_REUSE_CLEAN || op == NACRE_LEAF_COPY_REUSE ||
+	       op == NACRE_LEAF_RO_SEAL_REUSE;
 }
 
 static void nacre_claim_pin(struct page *page, unsigned long op)
 {
 	BUG_ON(PageCompound(page) || PageReserved(page) ||
 	       is_zero_pfn(page_to_pfn(page)));
+	if (op == NACRE_LEAF_RO_MAP) {
+		BUG_ON(!PageNacre(page) || page->private != NACRE_RO_CACHE_MAGIC ||
+		       page_count(page) < 3);
+		return;
+	}
 	if (nacre_claim_reuses(op)) {
 		BUG_ON(!PageNacre(page) || page->private != NACRE_CLEAN_POOL_MAGIC);
 	} else {
@@ -126,6 +133,8 @@ void nacre_private_claim(struct mm_struct *mm, void *slot, unsigned long value,
 		page->private = 0;
 		nacre_clean_pool_release(1);
 	}
+	if (op == NACRE_LEAF_RO_SEAL || op == NACRE_LEAF_RO_SEAL_REUSE)
+		page->private = NACRE_RO_CACHE_MAGIC;
 	if (op == NACRE_LEAF_COW_REPLACE)
 		nacre_private_released(old, ret.value);
 	else

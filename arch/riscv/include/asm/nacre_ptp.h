@@ -7,6 +7,7 @@
 
 #define NACRE_PTP_FORK_BATCH 0x50
 #define NACRE_PTP_ZAP_BATCH  0x51
+#define NACRE_RO_CACHE_EVICT 0x58
 #define NACRE_POOL_DRAIN     0x56
 #define NACRE_PTP_BATCH_MAX  64
 
@@ -52,6 +53,22 @@ struct page;
 #define NACRE_LEAF_SHARED_ZERO 5
 #define NACRE_LEAF_REUSE_CLEAN 7
 #define NACRE_LEAF_COPY_REUSE 8
+#define NACRE_LEAF_RO_SEAL 9
+#define NACRE_LEAF_RO_SEAL_REUSE 10
+#define NACRE_LEAF_RO_MAP 11
+
+#define NACRE_RO_CACHE_MAGIC 0x4e4143524f434845UL
+struct vm_area_struct;
+struct address_space;
+struct file;
+bool nacre_ro_cache_vma_eligible(struct vm_area_struct *vma);
+struct page *nacre_ro_cache_lookup(struct address_space *mapping,
+		pgoff_t index, unsigned long src_pfn);
+bool nacre_ro_cache_reserve_slot(struct file *file);
+void nacre_ro_cache_cancel(struct file *file);
+void nacre_ro_cache_insert(struct file *file, pgoff_t index,
+		struct page *src, struct page *dst);
+bool nacre_ro_cache_drain_all(void);
 
 #define NACRE_CLEAN_POOL_MAGIC 0x4e414352504f4f4cUL
 void nacre_clean_pool_mm_get(void);

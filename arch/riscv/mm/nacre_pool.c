@@ -124,6 +124,16 @@ static void nacre_clean_pool_drain_all(void)
 	nacre_clean_pool_drain(NACRE_CLEAN_POOL_MAX);
 }
 
+static void retry_ro_drain(struct work_struct *work);
+static DECLARE_DELAYED_WORK(ro_idle_work, retry_ro_drain);
+
+static void retry_ro_drain(struct work_struct *work)
+{
+	/* A gather or a temporary reference may outlive exit_mmap. */
+	if (!READ_ONCE(private_mms) && !nacre_ro_cache_drain_all())
+		schedule_delayed_work(&ro_idle_work, 1);
+}
+
 static void drain_idle(struct work_struct *work)
 {
 	if (!READ_ONCE(private_mms))
@@ -140,8 +150,10 @@ void nacre_clean_pool_mm_put(void)
 	BUG_ON(!private_mms);
 	last = !--private_mms;
 	local_irq_restore(flags);
-	if (last)
+	if (last) {
 		nacre_clean_pool_drain_all();
+		retry_ro_drain(NULL);
+	}
 }
 
 void nacre_clean_pool_stash(struct page *page)

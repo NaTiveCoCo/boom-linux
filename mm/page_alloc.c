@@ -1080,6 +1080,7 @@ __always_inline bool free_pages_prepare(struct page *page,
 	 * M restores NORMAL. Poisoning and init-on-free must never run here.
 	 */
 	if (unlikely(PageNacre(page))) {
+		BUG_ON(page->private == NACRE_RO_CACHE_MAGIC);
 		BUG_ON(order || compound || page->private != NACRE_CLEAN_POOL_MAGIC ||
 		       PageHWPoison(page) || (page->mapping && !PageAnon(page)));
 		if (PageAnon(page))
