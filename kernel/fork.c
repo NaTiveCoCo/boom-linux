@@ -1345,6 +1345,24 @@ struct mm_struct *mm_alloc(void)
 }
 EXPORT_SYMBOL_IF_KUNIT(mm_alloc);
 
+#ifdef CONFIG_RISCV
+/* The last user still holds the structural reference throughout __mmput. */
+static void nacre_leave_lazy_mm(void *arg)
+{
+	struct mm_struct *mm = arg;
+
+	if (current->active_mm == mm) {
+		BUG_ON(current->mm);
+		mmgrab_lazy_tlb(&init_mm);
+		current->active_mm = &init_mm;
+		switch_mm(mm, &init_mm, current);
+		local_flush_tlb_all();
+		mmdrop_lazy_tlb(mm);
+	}
+	BUG_ON((csr_read(CSR_SATP) & SATP_PPN) == virt_to_pfn(mm->pgd));
+}
+#endif
+
 static inline void __mmput(struct mm_struct *mm)
 {
 	VM_BUG_ON(atomic_read(&mm->mm_users));
@@ -1354,6 +1372,17 @@ static inline void __mmput(struct mm_struct *mm)
 	ksm_exit(mm);
 	khugepaged_exit(mm); /* must run before exit_mmap */
 	exit_mmap(mm);
+#ifdef CONFIG_RISCV
+	/*
+	 * Cover both exec retirement and eventual pgd_free, which may run
+	 * in scheduler context. Without ASIDs switch_mm clears the old CPU
+	 * bit before writing SATP, so rendezvous with every online hart.
+	 */
+	if (mm->context.nacre_prepared) {
+		BUG_ON(atomic_read(&mm->mm_users) || irqs_disabled());
+		on_each_cpu(nacre_leave_lazy_mm, mm, 1);
+	}
+#endif
 	mm_put_huge_zero_folio(mm);
 	set_mm_exe_file(mm, NULL);
 	if (!list_empty(&mm->mmlist)) {
@@ -2164,6 +2193,9 @@ __latent_entropy struct task_struct *copy_process(
 	struct file *pidfile = NULL;
 	const u64 clone_flags = args->flags;
 	struct nsproxy *nsp = current->nsproxy;
+#ifdef NACRE
+	struct vm_area_struct *nacre_buffer = NULL;
+#endif
 
 	/*
 	 * Don't allow sharing the root directory with processes in a different
@@ -2521,6 +2553,21 @@ __latent_entropy struct task_struct *copy_process(
 	if (retval)
 		goto bad_fork_cancel_cgroup;
 
+#ifdef NACRE
+	if (current->thread.nacre_flag == NACRE_HANDOFF && p->mm == current->mm) {
+		/* Admission and the child's later RELEASE must see the same TID. */
+		if (ns_of_pid(pid) != task_active_pid_ns(current)) {
+			retval = -EINVAL;
+			goto bad_fork_cancel_cgroup;
+		}
+		nacre_buffer = nacre_buffer_thread_prepare();
+		if (IS_ERR(nacre_buffer)) {
+			retval = PTR_ERR(nacre_buffer);
+			goto bad_fork_cancel_cgroup;
+		}
+	}
+#endif
+
 	/*
 	 * From this point on we must avoid any synchronous user-space
 	 * communication until we take the tasklist-lock. In particular, we do
@@ -2573,6 +2620,16 @@ __latent_entropy struct task_struct *copy_process(
 		retval = -EINTR;
 		goto bad_fork_core_free;
 	}
+
+#ifdef NACRE
+	if (nacre_buffer) {
+		/* Use the allocated PID before init_task_pid() sets p->thread_pid. */
+		retval = nacre_buffer_thread_admit(nacre_buffer, pid_vnr(pid));
+		if (retval)
+			goto bad_fork_core_free;
+		p->thread.nacre_buffer = nacre_buffer->vm_start;
+	}
+#endif
 
 	/* No more failure paths after this point. */
 
@@ -2628,6 +2685,10 @@ __latent_entropy struct task_struct *copy_process(
 	spin_unlock(&current->sighand->siglock);
 	syscall_tracepoint_update(p);
 	write_unlock_irq(&tasklist_lock);
+#ifdef NACRE
+	if (nacre_buffer)
+		mmap_write_unlock(current->mm);
+#endif
 
 	if (pidfile)
 		fd_install(pidfd, pidfile);
@@ -2649,6 +2710,10 @@ bad_fork_core_free:
 	sched_core_free(p);
 	spin_unlock(&current->sighand->siglock);
 	write_unlock_irq(&tasklist_lock);
+#ifdef NACRE
+	if (nacre_buffer)
+		nacre_buffer_thread_abort(nacre_buffer);
+#endif
 bad_fork_cancel_cgroup:
 	cgroup_cancel_fork(p, args);
 bad_fork_put_pidfd:

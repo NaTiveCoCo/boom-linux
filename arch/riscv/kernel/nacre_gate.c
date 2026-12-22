@@ -147,6 +147,8 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
     /* The gate saved AU's public FS before disabling FP in S. */
     struct pt_regs *gate_frame = regs - 1;
     bool grant = gate_frame->a7 & NACRE_SERVICE_GRANT_BIT;
+    BUG_ON(!irqs_disabled() || current->thread.nacre_grant_active);
+    current->thread.nacre_grant_active = grant;
     BUG_ON((gate_frame->a7 & ~NACRE_SERVICE_GRANT_BIT) != 1);
     /* The trusted AS ingress retains its existing service selector. */
     gate_frame->a7 = 1;
@@ -496,12 +498,15 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
         regs->cause = kind;
         regs->badaddr = value;
         fallthrough;
+    case CAUSE_IRQ_FLAG | IRQ_S_SOFT:
+    case CAUSE_IRQ_FLAG | IRQ_S_EXT:
     case CAUSE_IRQ_FLAG | IRQ_S_TIMER:
         regs->a0 = regs->orig_a0 = regs->a1 = regs->a2 = 0;
         regs->a3 = regs->a4 = regs->a5 = regs->a7 = 0;
         regs->cause = kind;
         break;
     default:
+        nacre_grant_cancel();
         panic("NACRE invalid public service kind=%lx", kind);
     }
 	instrumentation_end();
@@ -511,21 +516,27 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
     /* AS renews the private-word authorization for a futex restart block. */
     handoff |= kind == __NR_restart_syscall && value;
     instrumentation_begin();
+    /* BEGIN consumes this hart's AS mailbox before Linux can schedule. */
+    preempt_disable();
 #ifdef CONFIG_NACRE_M_TRAP
     nacre_m_gate_switch();
 #endif
     if (handoff) {
         struct sbiret ret = sbi_ecall(NACRE_SBI_REGISTER_EXT, 20, task_pid_vnr(current), 0, 0, 0, 0, 0);
         if (ret.error) {
+            nacre_grant_cancel();
+            preempt_enable_no_resched();
             pr_err("NACRE service BEGIN rejected kind=%lu error=%ld\n", kind, ret.error);
             syscall_enter_from_user_mode(regs, -1);
             do_group_exit(SIGKILL);
         }
     }
+    preempt_enable_no_resched();
     instrumentation_end();
     switch (regs->cause) {
+	case CAUSE_IRQ_FLAG | IRQ_S_SOFT:
+	case CAUSE_IRQ_FLAG | IRQ_S_EXT:
 	case CAUSE_IRQ_FLAG | IRQ_S_TIMER:
-		/* do_irq acknowledges/rearms the timer before irqentry_exit. */
 		#ifdef NACRE_PROFILE
             nacre_prof_gate_sub_begin(4);
 #endif
@@ -559,8 +570,6 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
             syscall_exit_to_user_mode(regs);
         }
         else {
-            BUG_ON(current->thread.nacre_grant_active);
-            if (grant) current->thread.nacre_grant_active = 1;
             #ifdef NACRE_PROFILE
             nacre_prof_gate_sub_begin(1);
 #endif
@@ -568,7 +577,6 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
 #ifdef NACRE_PROFILE
             nacre_prof_gate_sub_end();
 #endif
-            current->thread.nacre_grant_active = 0;
             nacre_signal_restart(regs);
         }
 		break;
@@ -585,17 +593,26 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
 		break;
 	default:
 		instrumentation_begin();
+		nacre_grant_cancel();
 		panic("NACRE unsupported AU cause=%lx", regs->cause);
 		instrumentation_end();
     }
     instrumentation_begin();
+    /* Native exit may have migrated. END selects by SATP and TID and
+     * publishes the completed mailbox on the returning hart. */
+    BUG_ON(!irqs_disabled());
+    preempt_disable();
     if (handoff) {
         struct sbiret ret = sbi_ecall(NACRE_SBI_REGISTER_EXT, 21, regs->a0, task_pid_vnr(current), 0, 0, 0, 0);
         if (ret.error) {
+            nacre_grant_cancel();
+            preempt_enable_no_resched();
             pr_err("NACRE service END rejected kind=%lu error=%ld\n", kind, ret.error);
             syscall_enter_from_user_mode(regs, -1);
             do_group_exit(SIGKILL);
         }
+    } else {
+        nacre_activate();
     }
 #ifdef CONFIG_NACRE_M_TRAP
     nacre_m_gate_switch();
@@ -603,7 +620,9 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
 #ifdef NACRE_PROFILE
     nacre_prof_gate_end();
 #endif
-    /* Ordinary returns restore AS-owned task metadata; END publishes M updates. */
+    /* IRQs stay masked through sret, which disarms the live grant. */
+    current->thread.nacre_grant_active = 0;
+    preempt_enable_no_resched();
     instrumentation_end();
 }
 

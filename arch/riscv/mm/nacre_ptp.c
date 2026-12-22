@@ -8,6 +8,7 @@
 #include <linux/percpu.h>
 #include <linux/sched.h>
 #include <asm/csr.h>
+#include <asm/tlb.h>
 #include <asm/nacre.h>
 #include <asm/nacre_registration.h>
 #include <asm/nacre_ptp.h>
@@ -62,6 +63,22 @@ static noinline void nacre_mm_started(void)
     asm volatile("nop" ::: "memory");
 }
 
+static void nacre_ptp_pool_init(void)
+{
+	static DEFINE_MUTEX(lock);
+	unsigned long base, end;
+
+	mutex_lock(&lock);
+	if (!READ_ONCE(nacre_ptp_pool_base)) {
+		base = checked(PTP_POOL_BASE, 0, 0, 0, 0);
+		end = checked(PTP_POOL_END, 0, 0, 0, 0);
+		BUG_ON(!base || end <= base || !PAGE_ALIGNED(base | end));
+		WRITE_ONCE(nacre_ptp_pool_end, end);
+		smp_store_release(&nacre_ptp_pool_base, base);
+	}
+	mutex_unlock(&lock);
+}
+
 int nacre_mm_init(struct mm_struct *mm, bool fork)
 {
 	if (current->thread.nacre_flag == NACRE_IDLE)
@@ -69,13 +86,7 @@ int nacre_mm_init(struct mm_struct *mm, bool fork)
 	BUG_ON((current->thread.nacre_flag != NACRE_REQUESTED && current->thread.nacre_flag != NACRE_HANDOFF) || mm == current->mm ||
 	       mm->context.nacre_cid ||
 	       !current->thread.nacre_cid || (csr_read(CSR_SATP) >> 60) != 8);
-	/* Query once on first NACRE construction, then reuse across mm lifetimes. */
-	if (!nacre_ptp_pool_base) {
-		nacre_ptp_pool_base = checked(PTP_POOL_BASE, 0, 0, 0, 0);
-		nacre_ptp_pool_end = checked(PTP_POOL_END, 0, 0, 0, 0);
-		BUG_ON(!nacre_ptp_pool_base || nacre_ptp_pool_end <= nacre_ptp_pool_base ||
-		       (nacre_ptp_pool_base | nacre_ptp_pool_end) & (PAGE_SIZE - 1));
-	}
+	nacre_ptp_pool_init();
 	/* Admit an independent empty root before any ELF/stack PTP allocation. */
 	if (current->thread.nacre_flag == NACRE_REQUESTED) {
 		struct sbiret ret = sbi_ecall(NACRE_SBI_REGISTER_EXT,
@@ -123,8 +134,8 @@ struct ptdesc *nacre_ptp_alloc(struct mm_struct *mm, unsigned int level)
 		return NULL;
 	if (ret.error)
 		panic("NACRE PTP allocation failed: %ld", ret.error);
-	BUG_ON((ret.value << PAGE_SHIFT) < nacre_ptp_pool_base ||
-	       (ret.value << PAGE_SHIFT) >= nacre_ptp_pool_end);
+	BUG_ON(ret.value < PFN_DOWN(READ_ONCE(nacre_ptp_pool_base)) ||
+	       ret.value >= PFN_DOWN(READ_ONCE(nacre_ptp_pool_end)));
 	ptdesc = page_ptdesc(pfn_to_page(ret.value));
 	BUG_ON(!PageReserved(ptdesc_page(ptdesc)) || ptdesc->pt_mm);
 	if (!(level ? pagetable_pmd_ctor(ptdesc) : pagetable_pte_ctor(ptdesc))) {
@@ -170,6 +181,13 @@ bool nacre_ptp_release(struct mm_struct *mm, struct ptdesc *ptdesc,
 	if (!nacre_ptp_contains(ptdesc_address(ptdesc)))
 		return false;
 	BUG_ON(!nacre_mm_managed(mm) || ptdesc->pt_mm != mm || level > 1);
+	/* M fences hardware translations at UNLINK. Its IPIs cannot wait
+	 * for IRQ-disabled Linux page-table walkers before pool reuse.
+	 */
+	if (installed) {
+		BUG_ON(irqs_disabled());
+		tlb_remove_table_sync_one();
+	}
 	nacre_ptp_dtor(ptdesc, pfn, level, "nacre_ptp_release");
 	ptdesc->pt_mm = NULL;
 	checked(installed ? PTP_FREE : PTP_CANCEL, __pa(mm->pgd), pfn, 0, 0);
@@ -197,8 +215,13 @@ unsigned long nacre_ptp_update(void *slot, unsigned long value, unsigned long op
 	BUG_ON(!nacre_ptp_contains(slot) || !nacre_mm_managed(mm));
 	/* Leaf PTPs are readable in S; the caller holds the native PTE lock. */
 	unsigned long old = READ_ONCE(*(unsigned long *)slot);
-	unsigned long retired = checked(PTP_UPDATE, __pa(mm->pgd), __pa(slot), value, op);
-	if (!op && !value && pte_nacre(__pte(old)))
+	unsigned long retired;
+	bool remove = !op && !value && pte_nacre(__pte(old));
+
+	if (remove)
+		BUG_ON(!PageNacre(pte_page(__pte(old))));
+	retired = checked(PTP_UPDATE, __pa(mm->pgd), __pa(slot), value, op);
+	if (remove)
 		nacre_private_released(old, retired);
 	else
 		BUG_ON(retired);
@@ -237,6 +260,7 @@ void nacre_ptp_fork_begin(struct mm_struct *mm, void *l0)
 
 	BUG_ON(nacre_batch_bad_context() || !nacre_mm_managed(mm) ||
 	       mm->context.nacre_prepared || !nacre_ptp_contains(l0));
+	preempt_disable();
 	ctx = this_cpu_ptr(&nacre_fork_ctx);
 	batch = this_cpu_ptr(&nacre_fork_batch);
 	BUG_ON(ctx->active || batch->count || batch->wrprotect_mask);
@@ -272,6 +296,7 @@ void nacre_ptp_fork_end(void)
 	ctx->active = false;
 	ctx->mm = NULL;
 	ctx->l0 = NULL;
+	preempt_enable();
 }
 
 void nacre_ptp_fork_add(struct mm_struct *mm, unsigned long addr, void *slot,
@@ -311,6 +336,7 @@ unsigned long nacre_ptp_zap_batch(struct mm_struct *mm, void *l0,
 	BUG_ON(nacre_batch_bad_context() || !nacre_mm_managed(mm) ||
 	       !nacre_ptp_contains(l0) || virt_to_ptdesc(l0)->pt_mm != mm ||
 	       !count || count > NACRE_PTP_BATCH_MAX);
+	preempt_disable();
 	active = this_cpu_ptr(&nacre_zap_active);
 	batch = this_cpu_ptr(&nacre_zap_batch);
 	BUG_ON(*active);
@@ -326,6 +352,7 @@ unsigned long nacre_ptp_zap_batch(struct mm_struct *mm, void *l0,
 	BUG_ON((retired & *pooled) || hweight_long(*pooled) > budget ||
 	       (count < BITS_PER_LONG && ((retired | *pooled) >> count)));
 	*active = false;
+	preempt_enable();
 	return retired;
 }
 
@@ -338,11 +365,14 @@ bool nacre_agent_slot(struct mm_struct *mm, unsigned long addr)
 
 void nacre_root_retire(struct mm_struct *mm)
 {
-	BUG_ON(!nacre_mm_managed(mm) || !mm->context.nacre_prepared);
+	BUG_ON(!nacre_mm_managed(mm) || !mm->context.nacre_prepared ||
+	       atomic_read(&mm->mm_users) || current->active_mm == mm);
 	unsigned long run = nacre_shmem_run(mm);
 	checked(ROOT_RETIRE, __pa(mm->pgd), 0, 0, 0);
 	nacre_shmem_run_cleanup(run);
 	mm->context.nacre_prepared = 0;
+	/* Early exec retirement must not issue DISCARD again at pgd_free. */
+	mm->context.nacre_cid = 0;
 #ifdef NACRE_PROFILE
     BUG_ON(!nacre_mm_private(mm));
     nacre_prof_mm_release(mm);

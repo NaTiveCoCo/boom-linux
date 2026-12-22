@@ -11,6 +11,9 @@
 #define NACRE_POOL_DRAIN     0x56
 #define NACRE_PTP_BATCH_MAX  64
 
+#define NACRE_PFN_BATCH_SIZE (NACRE_PTP_BATCH_MAX * sizeof(unsigned long))
+unsigned long nacre_pfn_batch_pa(const unsigned long *pfns);
+
 #define NACRE_LEAF_CLAIM_BATCH 0x57
 
 struct nacre_ptp_claim_entry {
@@ -105,12 +108,12 @@ extern unsigned long nacre_ptp_pool_base, nacre_ptp_pool_end;
 /* M still validates ownership and lifecycle on the service path. */
 static __always_inline bool nacre_ptp_contains(const void *ptr)
 {
-	unsigned long addr;
+	unsigned long addr, base = smp_load_acquire(&nacre_ptp_pool_base);
 
-	if (likely(!nacre_ptp_pool_base))
+	if (likely(!base))
 		return false;
 	addr = __pa(ptr);
-	return unlikely(addr >= nacre_ptp_pool_base && addr < nacre_ptp_pool_end);
+	return unlikely(addr >= base && addr < READ_ONCE(nacre_ptp_pool_end));
 }
 struct ptdesc *nacre_ptp_alloc(struct mm_struct *mm, unsigned int level);
 void nacre_ptp_dtor(struct ptdesc *ptdesc, unsigned long pfn,

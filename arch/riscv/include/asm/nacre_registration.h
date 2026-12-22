@@ -15,6 +15,7 @@
 #define NACRE_SBI_REGISTER_EXT 0x084e4143
 /* No input arguments; returns the fixed Agent ingress in sbiret.value. */
 #define NACRE_SBI_PREPARE 0
+#define NACRE_SERVICE_RELEASE 22
 #define NACRE_CSR_ASSTATUS 0x7c2
 #define NACRE_ASSTATUS_SPA 2
 #define NACRE_AS_ECALL 24
@@ -26,6 +27,7 @@
 #define NACRE_PTHREAD_FLAGS 0x003d0f00UL
 #define NACRE_THREAD_ADMIT 0x44
 #define NACRE_THREAD_SEAL 0x45
+#define NACRE_THREAD_ABORT 0x5a
 #define NACRE_TASK_DETACH 0x46
 #define NACRE_FUTEX_COMPARE 0x47
 #define NACRE_CONTAINER_ADMIT 0x52
@@ -42,7 +44,9 @@
 #ifndef __ASSEMBLY__
 #include <linux/types.h>
 void nacre_grant_switch(unsigned long fid);
+void nacre_grant_cancel(void);
 struct pt_regs;
+int nacre_futex_fault_in(u32 __user *address);
 int nacre_futex_compare(u32 __user *address, u32 expected);
 struct vm_area_struct;
 bool nacre_buffer_vma(const struct vm_area_struct *vma);
@@ -61,7 +65,9 @@ long nacre_signal_control(unsigned long operation, unsigned long buffer,
 void nacre_signal_release(void);
 int nacre_fork_mm_prepare(struct mm_struct *mm);
 void nacre_fork_publish(struct task_struct *child);
-void nacre_buffer_thread_prepare(struct task_struct *child);
+struct vm_area_struct *nacre_buffer_thread_prepare(void);
+int nacre_buffer_thread_admit(struct vm_area_struct *vma, pid_t tid);
+void nacre_buffer_thread_abort(struct vm_area_struct *vma);
 void nacre_buffer_release(void);
 void nacre_buffer_release_locked(void);
 void nacre_activate(void);

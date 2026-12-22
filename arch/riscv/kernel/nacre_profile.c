@@ -8,7 +8,9 @@
 struct nacre_s_prof nacre_s_prof;
 static unsigned long nacre_active_mms, dump_seq;
 
-/* Caller holds local IRQs disabled on the single hart. */
+/* Serialize mm transitions and dump numbering. Hot counters are atomic. */
+static DEFINE_SPINLOCK(nacre_prof_lock);
+
 static void nacre_prof_dump(void)
 {
     dump_seq++;
@@ -36,55 +38,55 @@ static void nacre_prof_dump(void)
             " zap_mm_cnt=%lu"
             " zap_mm_cyc=%lu"
             "\n", dump_seq,
-            nacre_s_prof.gate_cnt,
-            nacre_s_prof.gate_cyc,
-            nacre_s_prof.gate_sc_cnt,
-            nacre_s_prof.gate_sc_cyc,
-            nacre_s_prof.gate_pf_cnt,
-            nacre_s_prof.gate_pf_cyc,
-            nacre_s_prof.gate_fixup_cnt,
-            nacre_s_prof.gate_fixup_cyc,
-            nacre_s_prof.gate_irq_cnt,
-            nacre_s_prof.gate_irq_cyc,
-            nacre_s_prof.s_anon_zero_cnt,
-            nacre_s_prof.s_anon_zero_cyc,
-            nacre_s_prof.take_vma_cnt,
-            nacre_s_prof.take_vma_pages,
-            nacre_s_prof.take_vma_cyc,
-            nacre_s_prof.mprot_cnt,
-            nacre_s_prof.mprot_pages,
-            nacre_s_prof.mprot_cyc,
-            nacre_s_prof.fork_mm_cnt,
-            nacre_s_prof.fork_mm_cyc,
-            nacre_s_prof.zap_mm_cnt,
-            nacre_s_prof.zap_mm_cyc);
+            (unsigned long)atomic64_read(&nacre_s_prof.gate_cnt),
+            (unsigned long)atomic64_read(&nacre_s_prof.gate_cyc),
+            (unsigned long)atomic64_read(&nacre_s_prof.gate_sc_cnt),
+            (unsigned long)atomic64_read(&nacre_s_prof.gate_sc_cyc),
+            (unsigned long)atomic64_read(&nacre_s_prof.gate_pf_cnt),
+            (unsigned long)atomic64_read(&nacre_s_prof.gate_pf_cyc),
+            (unsigned long)atomic64_read(&nacre_s_prof.gate_fixup_cnt),
+            (unsigned long)atomic64_read(&nacre_s_prof.gate_fixup_cyc),
+            (unsigned long)atomic64_read(&nacre_s_prof.gate_irq_cnt),
+            (unsigned long)atomic64_read(&nacre_s_prof.gate_irq_cyc),
+            (unsigned long)atomic64_read(&nacre_s_prof.s_anon_zero_cnt),
+            (unsigned long)atomic64_read(&nacre_s_prof.s_anon_zero_cyc),
+            (unsigned long)atomic64_read(&nacre_s_prof.take_vma_cnt),
+            (unsigned long)atomic64_read(&nacre_s_prof.take_vma_pages),
+            (unsigned long)atomic64_read(&nacre_s_prof.take_vma_cyc),
+            (unsigned long)atomic64_read(&nacre_s_prof.mprot_cnt),
+            (unsigned long)atomic64_read(&nacre_s_prof.mprot_pages),
+            (unsigned long)atomic64_read(&nacre_s_prof.mprot_cyc),
+            (unsigned long)atomic64_read(&nacre_s_prof.fork_mm_cnt),
+            (unsigned long)atomic64_read(&nacre_s_prof.fork_mm_cyc),
+            (unsigned long)atomic64_read(&nacre_s_prof.zap_mm_cnt),
+            (unsigned long)atomic64_read(&nacre_s_prof.zap_mm_cyc));
 }
 
 void nacre_prof_mm_acquire(struct mm_struct *mm)
 {
     unsigned long flags;
-    local_irq_save(flags);
+    spin_lock_irqsave(&nacre_prof_lock, flags);
     BUG_ON(mm->context.nacre_prof_active);
     BUG_ON(nacre_active_mms == ~0UL);
     mm->context.nacre_prof_active = true;
     nacre_active_mms++;
-    local_irq_restore(flags);
+    spin_unlock_irqrestore(&nacre_prof_lock, flags);
 }
 
 /* Early exec retirement and final pgd_free may release the same mm. */
 void nacre_prof_mm_release(struct mm_struct *mm)
 {
     unsigned long flags;
-    local_irq_save(flags);
+    spin_lock_irqsave(&nacre_prof_lock, flags);
     if (!mm || !mm->context.nacre_prof_active) {
-        local_irq_restore(flags);
+        spin_unlock_irqrestore(&nacre_prof_lock, flags);
         return;
     }
     mm->context.nacre_prof_active = false;
     BUG_ON(!nacre_active_mms);
     if (!--nacre_active_mms)
         nacre_prof_dump();
-    local_irq_restore(flags);
+    spin_unlock_irqrestore(&nacre_prof_lock, flags);
 }
 
 void nacre_prof_gate_begin(void)
@@ -94,7 +96,7 @@ void nacre_prof_gate_begin(void)
     nacre_prof_add(&nacre_s_prof.gate_cnt, 1);
 }
 
-static unsigned long *sub_counter(unsigned int kind, bool cycles)
+static atomic64_t *sub_counter(unsigned int kind, bool cycles)
 {
     switch (kind) {
     case 1: return cycles ? &nacre_s_prof.gate_sc_cyc : &nacre_s_prof.gate_sc_cnt;
@@ -118,7 +120,7 @@ void nacre_prof_gate_sub_end(void)
     unsigned int kind = current->thread.nacre_prof_sub_kind;
     if (!kind) return;
     nacre_prof_add(sub_counter(kind, true),
-                   nacre_prof_cycle() - current->thread.nacre_prof_sub_start);
+                   nacre_prof_delta(nacre_prof_cycle(), current->thread.nacre_prof_sub_start));
     current->thread.nacre_prof_sub_kind = 0;
 }
 
@@ -128,23 +130,25 @@ void nacre_prof_task_gate_end(struct task_struct *task)
     unsigned long flags, now;
     unsigned int kind;
 
-    local_irq_save(flags);
+    spin_lock_irqsave(&nacre_prof_lock, flags);
     if (!task->thread.nacre_prof_gate_start) {
-        local_irq_restore(flags);
+        spin_unlock_irqrestore(&nacre_prof_lock, flags);
         return;
     }
     now = nacre_prof_cycle();
     kind = task->thread.nacre_prof_sub_kind;
     if (kind) {
-        *sub_counter(kind, true) += now - task->thread.nacre_prof_sub_start;
+        nacre_prof_add(sub_counter(kind, true),
+                       nacre_prof_delta(now, task->thread.nacre_prof_sub_start));
         task->thread.nacre_prof_sub_kind = 0;
     }
-    nacre_s_prof.gate_cyc += now - task->thread.nacre_prof_gate_start;
+    nacre_prof_add(&nacre_s_prof.gate_cyc,
+                   nacre_prof_delta(now, task->thread.nacre_prof_gate_start));
     task->thread.nacre_prof_gate_start = 0;
     /* The zero-mm dump may precede the last non-returning gate's close. */
     if (!nacre_active_mms)
         nacre_prof_dump();
-    local_irq_restore(flags);
+    spin_unlock_irqrestore(&nacre_prof_lock, flags);
 }
 
 void nacre_prof_gate_end(void)

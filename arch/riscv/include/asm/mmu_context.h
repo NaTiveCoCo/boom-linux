@@ -30,6 +30,7 @@ static inline int init_new_context(struct task_struct *tsk,
 	mm->context.nacre_cid = 0;
 	mm->context.nacre_prepared = 0;
 	mm->context.nacre_private = 0;
+	mutex_init(&mm->context.nacre_vdso_lock);
 #ifdef NACRE_PROFILE
 	mm->context.nacre_prof_active = false;
 #endif

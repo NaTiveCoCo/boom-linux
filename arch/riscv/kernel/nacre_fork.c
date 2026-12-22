@@ -15,6 +15,7 @@
 
 void nacre_activate(void)
 {
+    BUG_ON(!irqs_disabled() || !current->mm || current->active_mm != current->mm);
     BUG_ON(sbi_ecall(NACRE_SBI_REGISTER_EXT, 24, task_pid_vnr(current), 0, 0, 0, 0, 0).error);
 }
 
@@ -51,7 +52,6 @@ void nacre_fork_publish(struct task_struct *child)
     child->thread.nacre_prof_sub_start = 0;
     child->thread.nacre_prof_sub_kind = 0;
 #endif
-    if (thread) nacre_buffer_thread_prepare(child);
     mmap_read_lock(mm);
     for_each_vma(vmi, vma)
         if (nacre_buffer_vma(vma) && (!thread || vma->vm_start == child->thread.nacre_buffer)) {

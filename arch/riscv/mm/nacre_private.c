@@ -36,9 +36,12 @@ void nacre_protnone_finish(struct mm_struct *mm, unsigned long start,
 void nacre_private_released(unsigned long old, unsigned long retired)
 {
 	struct page *page = pfn_to_page(pte_pfn(__pte(old)));
-	BUG_ON(!pte_nacre(__pte(old)) || !PageNacre(page) || retired > 1);
+	/* Another hart may already have completed the last unmap. Only
+	 * the retirement owner may rely on the protection pin after SBI.
+	 */
+	BUG_ON(!pte_nacre(__pte(old)) || retired > 1);
 	if (retired) {
-		BUG_ON(page->private == NACRE_RO_CACHE_MAGIC);
+		BUG_ON(!PageNacre(page) || page->private == NACRE_RO_CACHE_MAGIC);
 		ClearPageNacre(page);
 		/* The last PTE was revoked, fenced and scrubbed before NORMAL. */
 		put_page(page);
@@ -87,6 +90,7 @@ void nacre_private_claim_batch(struct mm_struct *mm, pte_t *l0_base,
 	       !nacre_mm_managed(mm) || !nacre_ptp_contains(l0_base) ||
 	       !PAGE_ALIGNED(l0_base) || virt_to_ptdesc(l0_base)->pt_mm != mm ||
 	       !count || count > NACRE_PTP_BATCH_MAX);
+	preempt_disable();
 	active = this_cpu_ptr(&nacre_claim_active);
 	BUG_ON(*active);
 	*active = true;
@@ -113,6 +117,7 @@ void nacre_private_claim_batch(struct mm_struct *mm, pte_t *l0_base,
 	}
 	nacre_clean_pool_release(reused);
 	*active = false;
+	preempt_enable();
 }
 
 void nacre_private_claim(struct mm_struct *mm, void *slot, unsigned long value,
@@ -122,6 +127,8 @@ void nacre_private_claim(struct mm_struct *mm, void *slot, unsigned long value,
 	struct sbiret ret;
 	unsigned long old = READ_ONCE(*(unsigned long *)slot);
 	BUG_ON(!nacre_mm_managed(mm) || !nacre_ptp_contains(slot));
+	if (op == NACRE_LEAF_COW_REPLACE)
+		BUG_ON(!pte_nacre(__pte(old)) || !PageNacre(pte_page(__pte(old))));
 	nacre_claim_pin(page, op);
 	ret = sbi_ecall(NACRE_SBI_REGISTER_EXT, 13, __pa(mm->pgd), __pa(slot),
 			value, source, op, 0);

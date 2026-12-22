@@ -1916,7 +1916,7 @@ static int nacre_zap_private_batch(struct mmu_gather *tlb,
 			break;
 		page = nacre_private_leaf_page(tlb->mm, vma,
 				addr + offset * PAGE_SIZE, value, NULL);
-		BUG_ON(!page);
+		BUG_ON(!page || !PageNacre(page));
 		folio = page_folio(page);
 		if (folio_test_large(folio) || !should_zap_folio(details, folio))
 			break;
@@ -3857,10 +3857,7 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 				nacre_private_claim(mm, vmf->pte, pte_val(entry),
 						    page_to_phys(vmf->page), NACRE_LEAF_COPY);
 			}
-			/*
-			 * M has completed the full local invalidation. Preserve the
-			 * native Linux translation-accounting hook on this single hart.
-			 */
+			/* Preserve native TLB accounting after the monitor commit. */
 			flush_tlb_page(vma, vmf->address);
 			kmsan_copy_page_meta(&new_folio->page, vmf->page);
 		} else {
@@ -5650,8 +5647,10 @@ static struct folio *nacre_alloc_leaf(struct vm_area_struct *vma,
 	return folio;
 }
 
-/* The PTL serializes the final lookup and seal on this single hart.
- * A racing hit leaves the unused allocation and reservation to the caller.
+/*
+ * __do_fault holds the source folio lock across the final cache lookup,
+ * seal and insertion, even across unrelated mms. A racing hit leaves the
+ * unused allocation and reservation for do_read_fault to release.
  */
 static void nacre_install_ro(struct vm_fault *vmf, struct page *src,
 		struct folio **allocation, unsigned long op)
@@ -5661,7 +5660,7 @@ static void nacre_install_ro(struct vm_fault *vmf, struct page *src,
 	struct page *dst;
 	pte_t entry;
 
-	BUG_ON(!pte_none(ptep_get(vmf->pte)));
+	BUG_ON(!folio_test_locked(page_folio(src)) || !pte_none(ptep_get(vmf->pte)));
 	dst = nacre_ro_cache_lookup(mapping, vmf->pgoff, page_to_pfn(src));
 	if (dst) {
 		op = NACRE_LEAF_RO_MAP;
@@ -5683,7 +5682,7 @@ static void nacre_install_ro(struct vm_fault *vmf, struct page *src,
 
 static int __set_pte_range(struct vm_fault *vmf, struct folio *folio,
 		struct page *page, unsigned int nr, unsigned long addr,
-		struct folio **nacre_import_folio, bool *nacre_imported,
+		struct folio **nacre_import_folio,
 		unsigned long import_op)
 {
 	struct vm_area_struct *vma = vmf->vma;
@@ -5694,7 +5693,6 @@ static int __set_pte_range(struct vm_fault *vmf, struct folio *folio,
 	if (import_op == NACRE_LEAF_RO_SEAL || import_op == NACRE_LEAF_RO_SEAL_REUSE) {
 		BUG_ON(nr != 1 || write || addr != vmf->address);
 		nacre_install_ro(vmf, page, nacre_import_folio, import_op);
-		*nacre_imported = true;
 		return MM_FILEPAGES;
 	}
 
@@ -5726,8 +5724,6 @@ static int __set_pte_range(struct vm_fault *vmf, struct folio *folio,
 		page_table_check_ptes_set(vma->vm_mm, vmf->pte, new_entry, 1);
 		nacre_private_claim(vma->vm_mm, vmf->pte, pte_val(new_entry),
 			page_to_phys(page), import_op);
-		if (nacre_imported)
-			*nacre_imported = true;
 		update_mmu_cache_range(vmf, vma, addr, vmf->pte, nr);
 		return MM_ANONPAGES;
 	}
@@ -5773,7 +5769,7 @@ static int __set_pte_range(struct vm_fault *vmf, struct folio *folio,
 void set_pte_range(struct vm_fault *vmf, struct folio *folio,
 		struct page *page, unsigned int nr, unsigned long addr)
 {
-	__set_pte_range(vmf, folio, page, nr, addr, NULL, NULL, 0);
+	__set_pte_range(vmf, folio, page, nr, addr, NULL, 0);
 }
 
 static bool vmf_pte_changed(struct vm_fault *vmf)
@@ -5793,7 +5789,6 @@ static vm_fault_t __finish_fault(struct vm_fault *vmf,
 	vm_fault_t ret;
 	bool is_cow = (vmf->flags & FAULT_FLAG_WRITE) &&
 		      !(vma->vm_flags & VM_SHARED);
-	bool nacre_imported = false;
 	int type, nr_pages;
 	unsigned long addr = vmf->address;
 
@@ -5814,7 +5809,7 @@ static vm_fault_t __finish_fault(struct vm_fault *vmf,
 	}
 
 	if (pmd_none(*vmf->pmd)) {
-		if (PageTransCompound(page)) {
+		if (PageTransCompound(page) && !nacre_mm_private(vma->vm_mm)) {
 			ret = do_set_pmd(vmf, page);
 			if (ret != VM_FAULT_FALLBACK)
 				return ret;
@@ -5881,10 +5876,8 @@ static vm_fault_t __finish_fault(struct vm_fault *vmf,
 
 	folio_ref_add(folio, nr_pages - 1);
 	type = __set_pte_range(vmf, folio, page, nr_pages, addr,
-			       nacre_import_folio, &nacre_imported, import_op);
+			       nacre_import_folio, import_op);
 	add_mm_counter(vma->vm_mm, type, nr_pages);
-	if (unlikely(nacre_imported))
-		put_page(page);
 	ret = 0;
 
 unlock:
@@ -6516,7 +6509,8 @@ static vm_fault_t do_read_fault(struct vm_fault *vmf)
 	ret |= __finish_fault(vmf, &dst, op);
 	folio = page_folio(vmf->page);
 	folio_unlock(folio);
-	if (unlikely(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY)))
+	/* An import consumes a destination ref, never the source fault ref. */
+	if (import || unlikely(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY)))
 		folio_put(folio);
 out:
 	if (dst) {

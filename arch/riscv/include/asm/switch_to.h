@@ -16,7 +16,9 @@
 #include <asm/csr.h>
 #ifdef NACRE
 #include <asm/nacre_registration.h>
-/* prepare_task_switch runs before switch_mm_irqs_off changes the SATP root. */
+/* SAVE uses the outgoing SATP and TID. RESTORE runs after __switch_to
+ * with the incoming SATP and TID, possibly on a different hart.
+ */
 #define prepare_arch_switch(next) do { \
     if (unlikely(current->thread.nacre_grant_active)) \
         nacre_grant_switch(NACRE_GRANT_SAVE); \

@@ -215,8 +215,24 @@ void nacre_user_return_prepare(struct pt_regs *regs)
 /* The caller runs with scheduler IRQs disabled and the task's own SATP. */
 void nacre_grant_switch(unsigned long fid)
 {
+    BUG_ON(!irqs_disabled() || !current->mm || current->active_mm != current->mm);
     BUG_ON(sbi_ecall(NACRE_SBI_REGISTER_EXT, fid, task_pid_vnr(current),
                      0, 0, 0, 0, 0).error);
+}
+
+/* SAVE disarms hardware. Suppress RESTORE on the way to do_exit, where
+ * service RELEASE drops the saved (root, tid) entry even after migration.
+ */
+void nacre_grant_cancel(void)
+{
+	unsigned long flags;
+
+	if (!current->thread.nacre_grant_active)
+		return;
+	local_irq_save(flags);
+	nacre_grant_switch(NACRE_GRANT_SAVE);
+	current->thread.nacre_grant_active = 0;
+	local_irq_restore(flags);
 }
 
 /* Cancel private execution before either task exit or exec switches away. */
@@ -231,13 +247,15 @@ static bool nacre_cancel(void)
 	BUG_ON(!current->mm || !current->mm->context.nacre_prepared ||
 	       !current->thread.nacre_cid);
 	local_irq_save(flags);
-    current->thread.nacre_grant_active = 0;
-    if (current->thread.nacre_flag == NACRE_HANDOFF ||
-        current->thread.nacre_flag == NACRE_FORK_CHILD) nacre_activate();
-	if (current->thread.nacre_flag == NACRE_HANDOFF || current->thread.nacre_flag == NACRE_FORK_CHILD)
+	nacre_grant_cancel();
+	if (current->thread.nacre_flag != NACRE_PREPARED) {
+		nacre_activate();
 		nacre_unregister_asm(current->thread.nacre_cid, current->pid,
 				     current_pt_regs());
-	BUG_ON(sbi_ecall(NACRE_SBI_REGISTER_EXT, 22, task_pid_vnr(current), 0, 0, 0, 0, 0).error);
+	}
+	/* RELEASE uses the same namespace TID as grant SAVE and task DETACH. */
+	BUG_ON(sbi_ecall(NACRE_SBI_REGISTER_EXT, NACRE_SERVICE_RELEASE,
+			 task_pid_vnr(current), 0, 0, 0, 0, 0).error);
     nacre_signal_release();
 	current->thread.nacre_cid = 0;
 	current->thread.nacre_entry = 0;

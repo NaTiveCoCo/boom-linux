@@ -597,6 +597,9 @@ int futex_wait_setup(u32 __user *uaddr, u32 val, unsigned int flags,
 {
 	u32 uval;
 	int ret;
+#ifdef NACRE
+	bool retried = false;
+#endif
 
 	/*
 	 * Access the page AFTER the hash-bucket is locked.
@@ -625,13 +628,16 @@ retry_private:
 	*hb = futex_q_lock(q);
 
 #ifdef NACRE
-    if (current->thread.nacre_flag == NACRE_HANDOFF) {
-        /* AS prefaulted this exact word. Compare after locking, never against
-         * a staging copy; an unmapped word returns EFAULT without S uaccess. */
-        ret = nacre_futex_compare(uaddr, val);
-        if (ret) futex_q_unlock(*hb);
-        return ret;
-    }
+	if (current->thread.nacre_flag == NACRE_HANDOFF) {
+		ret = nacre_futex_compare(uaddr, val);
+		if (ret)
+			futex_q_unlock(*hb);
+		if (ret == -EFAULT && !retried && !nacre_futex_fault_in(uaddr)) {
+			retried = true;
+			goto retry;
+		}
+		return ret;
+	}
 #endif
 	ret = futex_get_value_locked(&uval, uaddr);
 

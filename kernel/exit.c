@@ -886,6 +886,11 @@ void __noreturn do_exit(long code)
 
 	WARN_ON(irqs_disabled());
 
+#ifdef NACRE
+	/* A fatal signal can abandon a gate before the syscall returns. */
+	if (unlikely(tsk->thread.nacre_grant_active))
+		nacre_grant_cancel();
+#endif
 	synchronize_group_exit(tsk, code);
 
 	WARN_ON(tsk->plug);
