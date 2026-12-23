@@ -220,9 +220,7 @@ void nacre_grant_switch(unsigned long fid)
                      0, 0, 0, 0, 0).error);
 }
 
-/* SAVE disarms hardware. Suppress RESTORE on the way to do_exit, where
- * service RELEASE drops the saved (root, tid) entry even after migration.
- */
+/* Discard live and saved grants on permanent task exit/error before ACTIVATE. */
 void nacre_grant_cancel(void)
 {
 	unsigned long flags;
@@ -230,7 +228,9 @@ void nacre_grant_cancel(void)
 	if (!current->thread.nacre_grant_active)
 		return;
 	local_irq_save(flags);
-	nacre_grant_switch(NACRE_GRANT_SAVE);
+	BUG_ON(!current->mm || current->active_mm != current->mm);
+	BUG_ON(sbi_ecall(NACRE_SBI_REGISTER_EXT, NACRE_GRANT_SAVE,
+			 task_pid_vnr(current), 1, 0, 0, 0, 0).error);
 	current->thread.nacre_grant_active = 0;
 	local_irq_restore(flags);
 }
