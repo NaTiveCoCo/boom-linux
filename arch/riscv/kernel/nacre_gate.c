@@ -611,8 +611,6 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
             syscall_enter_from_user_mode(regs, -1);
             do_group_exit(SIGKILL);
         }
-    } else {
-        nacre_activate();
     }
 #ifdef CONFIG_NACRE_M_TRAP
     nacre_m_gate_switch();
