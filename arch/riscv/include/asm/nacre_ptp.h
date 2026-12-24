@@ -7,6 +7,7 @@
 
 #define NACRE_PTP_FORK_BATCH 0x50
 #define NACRE_PTP_ZAP_BATCH  0x51
+#define NACRE_PTP_UPDATE_BATCH 0x59
 #define NACRE_RO_CACHE_EVICT 0x58
 #define NACRE_POOL_DRAIN     0x56
 #define NACRE_PTP_BATCH_MAX  64
@@ -37,6 +38,13 @@ struct nacre_ptp_fork_batch {
 	unsigned short indices[NACRE_PTP_BATCH_MAX];
 };
 
+struct nacre_ptp_update_batch {
+	unsigned long count;
+	unsigned long entries_pte[NACRE_PTP_BATCH_MAX];
+	unsigned short indices[NACRE_PTP_BATCH_MAX];
+};
+_Static_assert(sizeof(struct nacre_ptp_update_batch) <= 4096, "update batch exceeds page");
+
 struct nacre_ptp_zap_batch {
 	unsigned long count;
 	unsigned long pool_budget;
@@ -45,6 +53,7 @@ struct nacre_ptp_zap_batch {
 };
 
 struct mm_struct;
+struct mmu_gather;
 struct ptdesc;
 struct page;
 
@@ -59,6 +68,7 @@ struct page;
 #define NACRE_LEAF_RO_SEAL 9
 #define NACRE_LEAF_RO_SEAL_REUSE 10
 #define NACRE_LEAF_RO_MAP 11
+#define NACRE_LEAF_COW_REPLACE_REUSE 12
 
 #define NACRE_RO_CACHE_MAGIC 0x4e4143524f434845UL
 struct vm_area_struct;
@@ -118,8 +128,10 @@ static __always_inline bool nacre_ptp_contains(const void *ptr)
 struct ptdesc *nacre_ptp_alloc(struct mm_struct *mm, unsigned int level);
 void nacre_ptp_dtor(struct ptdesc *ptdesc, unsigned long pfn,
 		    unsigned int level, const char *tag);
-bool nacre_ptp_release(struct mm_struct *mm, struct ptdesc *ptdesc,
-                        unsigned int level, bool installed);
+bool nacre_ptp_cancel(struct mm_struct *mm, struct ptdesc *ptdesc, unsigned int level);
+bool nacre_ptp_release_tlb(struct mmu_gather *tlb, struct ptdesc *ptdesc,
+			   unsigned int level);
+void nacre_ptp_flush_tlb(struct mmu_gather *tlb);
 bool nacre_ptp_populate(struct mm_struct *mm, void *slot, unsigned long pfn);
 void nacre_ptp_unlink(struct mm_struct *mm, void *slot, unsigned long pfn);
 void nacre_ptp_fork_begin(struct mm_struct *mm, void *l0);
@@ -130,5 +142,8 @@ void nacre_ptp_fork_add(struct mm_struct *mm, unsigned long addr, void *slot,
 unsigned long nacre_ptp_zap_batch(struct mm_struct *mm, void *l0,
 				 const unsigned short *indices, unsigned long count,
 				 unsigned long budget, unsigned long *pooled);
+void nacre_ptp_update_batch(struct mm_struct *mm, void *l0,
+			    const unsigned short *indices, const unsigned long *values,
+			    unsigned long count);
 unsigned long nacre_ptp_update(void *slot, unsigned long value, unsigned long op);
 #endif

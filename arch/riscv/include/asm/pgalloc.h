@@ -197,7 +197,7 @@ static inline void __pmd_free_tlb(struct mmu_gather *tlb, pmd_t *pmd,
 {
 	struct ptdesc *ptdesc = virt_to_ptdesc(pmd);
 
-	if (nacre_ptp_release(tlb->mm, ptdesc, 1, true))
+	if (nacre_ptp_release_tlb(tlb, ptdesc, 1))
 		return;
 
 	pagetable_pmd_dtor(ptdesc);
@@ -211,7 +211,7 @@ static inline void __pte_free_tlb(struct mmu_gather *tlb, pgtable_t pte,
 {
 	struct ptdesc *ptdesc = page_ptdesc(pte);
 
-	if (nacre_ptp_release(tlb->mm, ptdesc, 0, true))
+	if (nacre_ptp_release_tlb(tlb, ptdesc, 0))
 		return;
 
 	pagetable_pte_dtor(ptdesc);

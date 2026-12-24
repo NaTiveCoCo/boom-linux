@@ -51,7 +51,7 @@ void nacre_private_released(unsigned long old, unsigned long retired)
 static bool nacre_claim_reuses(unsigned long op)
 {
 	return op == NACRE_LEAF_REUSE_CLEAN || op == NACRE_LEAF_COPY_REUSE ||
-	       op == NACRE_LEAF_RO_SEAL_REUSE;
+	       op == NACRE_LEAF_RO_SEAL_REUSE || op == NACRE_LEAF_COW_REPLACE_REUSE;
 }
 
 static void nacre_claim_pin(struct page *page, unsigned long op)
@@ -126,8 +126,10 @@ void nacre_private_claim(struct mm_struct *mm, void *slot, unsigned long value,
 	struct page *page = pfn_to_page(pte_pfn(__pte(value)));
 	struct sbiret ret;
 	unsigned long old = READ_ONCE(*(unsigned long *)slot);
+	bool cow = op == NACRE_LEAF_COW_REPLACE || op == NACRE_LEAF_COW_REPLACE_REUSE;
+
 	BUG_ON(!nacre_mm_managed(mm) || !nacre_ptp_contains(slot));
-	if (op == NACRE_LEAF_COW_REPLACE)
+	if (cow)
 		BUG_ON(!pte_nacre(__pte(old)) || !PageNacre(pte_page(__pte(old))));
 	nacre_claim_pin(page, op);
 	ret = sbi_ecall(NACRE_SBI_REGISTER_EXT, 13, __pa(mm->pgd), __pa(slot),
@@ -142,7 +144,7 @@ void nacre_private_claim(struct mm_struct *mm, void *slot, unsigned long value,
 	}
 	if (op == NACRE_LEAF_RO_SEAL || op == NACRE_LEAF_RO_SEAL_REUSE)
 		page->private = NACRE_RO_CACHE_MAGIC;
-	if (op == NACRE_LEAF_COW_REPLACE)
+	if (cow)
 		nacre_private_released(old, ret.value);
 	else
 		BUG_ON(ret.value);

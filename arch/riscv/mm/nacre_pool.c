@@ -86,6 +86,8 @@ struct folio *nacre_clean_pool_pop(void)
 	unsigned long flags;
 	struct folio *folio = NULL;
 
+	if (!READ_ONCE(nacre_clean_pool_count))
+		return NULL;
 	spin_lock_irqsave(&nacre_pool_lock, flags);
 	if (nacre_clean_pool_count) {
 		/* Keep the reservation and magic through charge and fault retries.

@@ -122,7 +122,7 @@ static inline void pte_free(struct mm_struct *mm, struct page *pte_page)
 	struct ptdesc *ptdesc = page_ptdesc(pte_page);
 
 #ifdef CONFIG_RISCV
-	if (nacre_ptp_release(mm, ptdesc, 0, false))
+	if (nacre_ptp_cancel(mm, ptdesc, 0))
 		return;
 #endif
 	pagetable_pte_dtor(ptdesc);
@@ -180,7 +180,7 @@ static inline void pmd_free(struct mm_struct *mm, pmd_t *pmd)
 
 	BUG_ON((unsigned long)pmd & (PAGE_SIZE-1));
 #ifdef CONFIG_RISCV
-	if (nacre_ptp_release(mm, ptdesc, 1, false))
+	if (nacre_ptp_cancel(mm, ptdesc, 1))
 		return;
 #endif
 	pagetable_pmd_dtor(ptdesc);

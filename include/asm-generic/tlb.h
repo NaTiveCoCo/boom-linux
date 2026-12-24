@@ -301,6 +301,13 @@ static inline void tlb_flush_rmaps(struct mmu_gather *tlb, struct vm_area_struct
 struct mmu_gather {
 	struct mm_struct	*mm;
 
+#ifdef CONFIG_RISCV
+	/* Detached NACRE tables share one software-walker synchronization. */
+	struct ptdesc		*nacre_ptps[32];
+	u8			nacre_ptp_levels[32];
+	unsigned int		nacre_ptp_nr;
+#endif
+
 #ifdef CONFIG_MMU_GATHER_TABLE_FREE
 	struct mmu_table_batch	*batch;
 #endif

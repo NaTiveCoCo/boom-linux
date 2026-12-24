@@ -3727,6 +3727,9 @@ vm_fault_t __vmf_anon_prepare(struct vm_fault *vmf)
 	return ret;
 }
 
+static struct folio *nacre_alloc_leaf(struct vm_area_struct *vma,
+				      unsigned long addr, bool *reused, gfp_t gfp);
+
 /*
  * Handle the case of a page which we actually need to copy to a new page,
  * either due to COW or unsharing.
@@ -3758,6 +3761,7 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 	bool pfn_is_zero;
 	bool nacre_new_private;
 	bool nacre_monitor_cow;
+	bool nacre_reused = false;
 
 	delayacct_wpcopy_start();
 
@@ -3779,8 +3783,11 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 			   nacre_should_install_private_leaf(vma, vmf->address) ||
 			   (pte_present(vmf->orig_pte) &&
 			    pte_nacre(vmf->orig_pte));
-	new_folio = folio_prealloc(mm, vma, vmf->address,
-				   pfn_is_zero && !nacre_new_private);
+	if (nacre_monitor_cow && pte_nacre(vmf->orig_pte))
+		new_folio = nacre_alloc_leaf(vma, vmf->address, &nacre_reused, GFP_KERNEL);
+	else
+		new_folio = folio_prealloc(mm, vma, vmf->address,
+					   pfn_is_zero && !nacre_new_private);
 	if (!new_folio)
 		goto oom;
 
@@ -3841,7 +3848,7 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 
 		if (nacre_monitor_cow) {
 			/*
-			 * The Monitor copies a checked source into a fresh
+			 * The Monitor copies a checked source into a new or pooled
 			 * private destination and commits the mapping. Linux retains
 			 * native rmap/RSS accounting around that transaction.
 			 */
@@ -3849,16 +3856,19 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 						RMAP_EXCLUSIVE);
 			folio_add_lru_vma(new_folio, vma);
 			BUG_ON(unshare && pte_write(entry));
-			if (pte_nacre(vmf->orig_pte))
+			if (pte_nacre(vmf->orig_pte)) {
 				nacre_private_claim(mm, vmf->pte, pte_val(entry),
-						    pte_val(vmf->orig_pte), NACRE_LEAF_COW_REPLACE);
-			else {
+						    pte_val(vmf->orig_pte),
+						    nacre_reused ? NACRE_LEAF_COW_REPLACE_REUSE :
+						    NACRE_LEAF_COW_REPLACE);
+				/* M already flushed the root's harts at clear and publish. */
+				local_flush_tlb_page(vmf->address);
+			} else {
 				BUG_ON(PageNacre(vmf->page));
 				nacre_private_claim(mm, vmf->pte, pte_val(entry),
 						    page_to_phys(vmf->page), NACRE_LEAF_COPY);
+				flush_tlb_page(vma, vmf->address);
 			}
-			/* Preserve native TLB accounting after the monitor commit. */
-			flush_tlb_page(vma, vmf->address);
 			kmsan_copy_page_meta(&new_folio->page, vmf->page);
 		} else {
 			/*

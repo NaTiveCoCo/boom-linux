@@ -88,11 +88,21 @@ bool can_change_pte_writable(struct vm_area_struct *vma, unsigned long addr,
 	return pte_dirty(pte);
 }
 
+static void nacre_flush_prot_batch(struct mm_struct *mm, pte_t *l0,
+				   struct nacre_ptp_update_batch *batch)
+{
+	if (!batch->count)
+		return;
+	nacre_ptp_update_batch(mm, l0, batch->indices, batch->entries_pte, batch->count);
+	batch->count = 0;
+}
+
 static long change_pte_range(struct mmu_gather *tlb,
 		struct vm_area_struct *vma, pmd_t *pmd, unsigned long addr,
 		unsigned long end, pgprot_t newprot, unsigned long cp_flags)
 {
-	pte_t *pte, oldpte;
+	pte_t *pte, oldpte, *l0 = NULL;
+	struct nacre_ptp_update_batch batch;
 	spinlock_t *ptl;
 	long pages = 0;
 	int target_node = NUMA_NO_NODE;
@@ -114,10 +124,20 @@ static long change_pte_range(struct mmu_gather *tlb,
 	    atomic_read(&vma->vm_mm->mm_users) == 1)
 		target_node = numa_node_id();
 
+	batch.count = 0;
+	if (!prot_numa && !uffd_wp && !uffd_wp_resolve &&
+	    nacre_mm_private(vma->vm_mm) && nacre_ptp_contains(pte))
+		l0 = (pte_t *)((unsigned long)pte & PAGE_MASK);
+
 	flush_tlb_batched_pending(vma->vm_mm);
 	arch_enter_lazy_mmu_mode();
 	do {
+		bool private;
+
 		oldpte = ptep_get(pte);
+		private = l0 && pte_present(oldpte) && pte_nacre(oldpte);
+		if (!private && batch.count)
+			nacre_flush_prot_batch(vma->vm_mm, l0, &batch);
 		if (pte_present(oldpte)) {
 			pte_t ptent;
 
@@ -175,7 +195,9 @@ static long change_pte_range(struct mmu_gather *tlb,
 						jiffies_to_msecs(jiffies));
 			}
 
-			oldpte = ptep_modify_prot_start(vma, addr, pte);
+			/* M presets A/D and the PTL stabilizes private leaves. */
+			if (!private)
+				oldpte = ptep_modify_prot_start(vma, addr, pte);
 			ptent = pte_modify(oldpte, newprot);
 
 			if (uffd_wp)
@@ -201,6 +223,19 @@ static long change_pte_range(struct mmu_gather *tlb,
 			    can_change_pte_writable(vma, addr, ptent))
 				ptent = pte_mkwrite(ptent, vma);
 
+			if (private && pte_val(ptent) && pte_nacre(ptent) &&
+			    pte_pfn(oldpte) == pte_pfn(ptent) && !pte_same(oldpte, ptent)) {
+				page_table_check_ptes_set(vma->vm_mm, pte, ptent, 1);
+				batch.indices[batch.count] = pte - l0;
+				batch.entries_pte[batch.count++] = pte_val(ptent);
+				if (batch.count == NACRE_PTP_BATCH_MAX)
+					nacre_flush_prot_batch(vma->vm_mm, l0, &batch);
+				/* M synchronizes the root's harts, including executable changes. */
+				pages++;
+				continue;
+			}
+			if (batch.count)
+				nacre_flush_prot_batch(vma->vm_mm, l0, &batch);
 			ptep_modify_prot_commit(vma, addr, pte, oldpte, ptent);
 			if (pte_needs_flush(oldpte, ptent))
 				tlb_flush_pte_range(tlb, addr, PAGE_SIZE);
@@ -296,6 +331,7 @@ static long change_pte_range(struct mmu_gather *tlb,
 			}
 		}
 	} while (pte++, addr += PAGE_SIZE, addr != end);
+	nacre_flush_prot_batch(vma->vm_mm, l0, &batch);
 	arch_leave_lazy_mmu_mode();
 	pte_unmap_unlock(pte - 1, ptl);
 

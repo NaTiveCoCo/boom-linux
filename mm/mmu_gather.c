@@ -362,6 +362,10 @@ static inline void tlb_table_init(struct mmu_gather *tlb) { }
 static void tlb_flush_mmu_free(struct mmu_gather *tlb)
 {
 	tlb_table_flush(tlb);
+#ifdef CONFIG_RISCV
+	if (unlikely(tlb->nacre_ptp_nr))
+		nacre_ptp_flush_tlb(tlb);
+#endif
 #ifndef CONFIG_MMU_GATHER_NO_GATHER
 	tlb_batch_pages_flush(tlb);
 #endif
@@ -378,6 +382,9 @@ static void __tlb_gather_mmu(struct mmu_gather *tlb, struct mm_struct *mm,
 {
 	tlb->mm = mm;
 	tlb->fullmm = fullmm;
+#ifdef CONFIG_RISCV
+	tlb->nacre_ptp_nr = 0;
+#endif
 
 #ifndef CONFIG_MMU_GATHER_NO_GATHER
 	tlb->need_flush_all = 0;

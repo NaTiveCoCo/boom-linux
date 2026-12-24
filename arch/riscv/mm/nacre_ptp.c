@@ -68,6 +68,8 @@ static void nacre_ptp_pool_init(void)
 	static DEFINE_MUTEX(lock);
 	unsigned long base, end;
 
+	if (likely(smp_load_acquire(&nacre_ptp_pool_base)))
+		return;
 	mutex_lock(&lock);
 	if (!READ_ONCE(nacre_ptp_pool_base)) {
 		base = checked(PTP_POOL_BASE, 0, 0, 0, 0);
@@ -174,23 +176,65 @@ void nacre_ptp_dtor(struct ptdesc *ptdesc, unsigned long pfn,
 }
 EXPORT_SYMBOL(nacre_ptp_dtor);
 
-bool nacre_ptp_release(struct mm_struct *mm, struct ptdesc *ptdesc,
-                        unsigned int level, bool installed)
+static bool nacre_ptp_owned(struct mm_struct *mm, struct ptdesc *ptdesc,
+			    unsigned int level)
 {
-	unsigned long pfn = page_to_pfn(ptdesc_page(ptdesc));
 	if (!nacre_ptp_contains(ptdesc_address(ptdesc)))
 		return false;
 	BUG_ON(!nacre_mm_managed(mm) || ptdesc->pt_mm != mm || level > 1);
+	return true;
+}
+
+/* Never-installed tables have no concurrent walkers. */
+bool nacre_ptp_cancel(struct mm_struct *mm, struct ptdesc *ptdesc, unsigned int level)
+{
+	unsigned long pfn;
+
+	if (!nacre_ptp_owned(mm, ptdesc, level))
+		return false;
+	pfn = page_to_pfn(ptdesc_page(ptdesc));
+	nacre_ptp_dtor(ptdesc, pfn, level, "nacre_ptp_cancel");
+	ptdesc->pt_mm = NULL;
+	checked(PTP_CANCEL, __pa(mm->pgd), pfn, 0, 0);
+	return true;
+}
+
+void nacre_ptp_flush_tlb(struct mmu_gather *tlb)
+{
+	unsigned int i;
+
+	if (!tlb->nacre_ptp_nr)
+		return;
 	/* M fences hardware translations at UNLINK. Its IPIs cannot wait
 	 * for IRQ-disabled Linux page-table walkers before pool reuse.
 	 */
-	if (installed) {
-		BUG_ON(irqs_disabled());
-		tlb_remove_table_sync_one();
+	BUG_ON(irqs_disabled());
+	tlb_remove_table_sync_one();
+	for (i = 0; i < tlb->nacre_ptp_nr; i++) {
+		struct ptdesc *ptdesc = tlb->nacre_ptps[i];
+		unsigned long pfn = page_to_pfn(ptdesc_page(ptdesc));
+
+		BUG_ON(ptdesc->pt_mm != tlb->mm);
+		nacre_ptp_dtor(ptdesc, pfn, tlb->nacre_ptp_levels[i],
+			       "nacre_ptp_release_batch");
+		ptdesc->pt_mm = NULL;
+		checked(PTP_FREE, __pa(tlb->mm->pgd), pfn, 0, 0);
 	}
-	nacre_ptp_dtor(ptdesc, pfn, level, "nacre_ptp_release");
-	ptdesc->pt_mm = NULL;
-	checked(installed ? PTP_FREE : PTP_CANCEL, __pa(mm->pgd), pfn, 0, 0);
+	tlb->nacre_ptp_nr = 0;
+}
+
+bool nacre_ptp_release_tlb(struct mmu_gather *tlb, struct ptdesc *ptdesc,
+			   unsigned int level)
+{
+	unsigned int nr = tlb->nacre_ptp_nr;
+
+	if (!nacre_ptp_owned(tlb->mm, ptdesc, level))
+		return false;
+	BUG_ON(nr >= ARRAY_SIZE(tlb->nacre_ptps));
+	tlb->nacre_ptps[nr] = ptdesc;
+	tlb->nacre_ptp_levels[nr] = level;
+	if (++tlb->nacre_ptp_nr == ARRAY_SIZE(tlb->nacre_ptps))
+		nacre_ptp_flush_tlb(tlb);
 	return true;
 }
 
@@ -241,6 +285,7 @@ struct nacre_fork_ctx {
 
 static DEFINE_PER_CPU_PAGE_ALIGNED(struct nacre_ptp_fork_batch, nacre_fork_batch);
 static DEFINE_PER_CPU_PAGE_ALIGNED(struct nacre_ptp_zap_batch, nacre_zap_batch);
+static DEFINE_PER_CPU_PAGE_ALIGNED(struct nacre_ptp_update_batch, nacre_update_batch);
 static DEFINE_PER_CPU(struct nacre_fork_ctx, nacre_fork_ctx);
 static DEFINE_PER_CPU(bool, nacre_zap_active);
 static_assert(sizeof(struct nacre_ptp_fork_batch) <= PAGE_SIZE &&
@@ -354,6 +399,27 @@ unsigned long nacre_ptp_zap_batch(struct mm_struct *mm, void *l0,
 	*active = false;
 	preempt_enable();
 	return retired;
+}
+
+void nacre_ptp_update_batch(struct mm_struct *mm, void *l0,
+			    const unsigned short *indices, const unsigned long *values,
+			    unsigned long count)
+{
+	struct nacre_ptp_update_batch *batch;
+
+	BUG_ON(nacre_batch_bad_context() || !nacre_mm_private(mm) ||
+	       !nacre_ptp_contains(l0) || virt_to_ptdesc(l0)->pt_mm != mm ||
+	       !PAGE_ALIGNED(l0) || !count || count > NACRE_PTP_BATCH_MAX);
+	preempt_disable();
+	batch = this_cpu_ptr(&nacre_update_batch);
+	BUG_ON(batch->count);
+	batch->count = count;
+	memcpy(batch->indices, indices, count * sizeof(*indices));
+	memcpy(batch->entries_pte, values, count * sizeof(*values));
+	BUG_ON(checked(NACRE_PTP_UPDATE_BATCH, __pa(mm->pgd), __pa(l0),
+		       per_cpu_ptr_to_phys(batch), count));
+	batch->count = 0;
+	preempt_enable();
 }
 
 /* Test the root slot, not a VMA identity: free_pgtables may merge ranges. */
