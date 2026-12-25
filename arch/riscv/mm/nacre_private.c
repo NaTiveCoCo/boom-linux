@@ -32,9 +32,12 @@ void nacre_protnone_finish(struct mm_struct *mm, unsigned long start,
 /* M reports final retirement; a shared PFN keeps its one protection reference. */
 void nacre_private_released(unsigned long old, unsigned long retired)
 {
-	struct page *page = pfn_to_page(pte_pfn(__pte(old)));
-	BUG_ON(!pte_nacre(__pte(old)) || !PageNacre(page) || retired > 1);
+	/* Another hart can drop the last pin as soon as our SBI call returns. */
+	BUG_ON(!pte_nacre(__pte(old)) || retired > 1);
 	if (retired) {
+		struct page *page = pte_page(__pte(old));
+
+		BUG_ON(!PageNacre(page));
 		ClearPageNacre(page);
 		/* The last PTE was revoked, fenced and scrubbed before returning to Linux buddy. */
 		put_page(page);
@@ -44,11 +47,13 @@ void nacre_private_released(unsigned long old, unsigned long retired)
 void nacre_private_claim(struct mm_struct *mm, unsigned long addr, void *slot, unsigned long value,
 			 unsigned long source, unsigned long op)
 {
-#ifdef CONFIG_NACRE_SW_BASELINE
-	struct page *page = pfn_to_page(pte_pfn(__pte(value)));
+	struct page *page = pte_page(__pte(value));
 	unsigned long old = READ_ONCE(*(unsigned long *)slot);
 	struct sbiret ret;
 
+	if (op == NACRE_LEAF_COW_REPLACE)
+		BUG_ON(!pte_nacre(__pte(old)) || !PageNacre(pte_page(__pte(old))));
+#ifdef CONFIG_NACRE_SW_BASELINE
 	BUG_ON(!nacre_mm_managed(mm) || PageNacre(page) || PageCompound(page) ||
 	       PageReserved(page) || is_zero_pfn(page_to_pfn(page)));
 	/* Hold one protection reference until M-Bitmap scrubs and clears the 1-bit tag. */
@@ -69,9 +74,6 @@ void nacre_private_claim(struct mm_struct *mm, unsigned long addr, void *slot, u
 	else
 		BUG_ON(ret.value);
 #else
-	struct page *page = pfn_to_page(pte_pfn(__pte(value)));
-	struct sbiret ret;
-	unsigned long old = READ_ONCE(*(unsigned long *)slot);
 	BUG_ON(!nacre_mm_managed(mm) || !nacre_ptp_contains(slot) ||
 	       PageNacre(page) || PageCompound(page) || PageReserved(page) ||
 	       is_zero_pfn(page_to_pfn(page)));

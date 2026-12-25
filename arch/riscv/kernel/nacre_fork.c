@@ -12,6 +12,7 @@
 
 void nacre_activate(void)
 {
+    BUG_ON(!irqs_disabled() || !current->mm || current->active_mm != current->mm);
     BUG_ON(sbi_ecall(NACRE_SBI_REGISTER_EXT, 24, task_pid_vnr(current), 0, 0, 0, 0, 0).error);
 }
 
@@ -42,7 +43,6 @@ void nacre_fork_publish(struct task_struct *child)
     VMA_ITERATOR(vmi, mm, 0);
     unsigned long address = 0, capacity = 0, limit = 0, flags;
     bool thread = mm == current->mm;
-    if (thread) nacre_buffer_thread_prepare(child);
     mmap_read_lock(mm);
     for_each_vma(vmi, vma)
         if (nacre_buffer_vma(vma) && (!thread || vma->vm_start == child->thread.nacre_buffer)) {

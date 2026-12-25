@@ -231,9 +231,11 @@ int nacre_adopt_vdso_text(struct vm_area_struct *vma)
 		struct sbiret result;
 
 		BUG_ON(!ptep);
-		WRITE_ONCE(*ptep, pte);
 		result = sbi_ecall(NACRE_SBI_REGISTER_EXT, 15, __pa(mm->pgd),
 				   addr, page_to_phys(info->cm->pages[i]), pte_val(pte), 0, 0);
+		/* A competing fault treats a present PTE as completed adoption. */
+		if (!result.error)
+			WRITE_ONCE(*ptep, pte);
 		pte_unmap_unlock(ptep, ptl);
 		if (result.error) {
 			ret = -EIO;
@@ -376,13 +378,31 @@ static vm_fault_t vdso_fault(const struct vm_special_mapping *sm,
 	int ret;
 
 	if (vma->vm_mm && nacre_mm_private(vma->vm_mm)) {
+		spinlock_t *ptl;
+		pte_t *slot;
+
 		nacre_debug("[NACRE][vdso-fault] enter pid=%d comm=%s mm=%px root=%lx addr=%lx pgoff=%lx vma=[%lx,%lx) flags=%lx mixed=%d pfnmap=%d\n",
 			   current->pid, current->comm, vma->vm_mm,
 			   __pa(vma->vm_mm->pgd), vmf->address, vmf->pgoff,
 			   vma->vm_start, vma->vm_end, vma->vm_flags,
 			   !!(vma->vm_flags & VM_MIXEDMAP),
 			   !!(vma->vm_flags & VM_PFNMAP));
-		ret = nacre_adopt_vdso_text(vma);
+		/* Adoption covers the whole image. Recheck after a competing fault. */
+		mutex_lock(&vma->vm_mm->context.nacre_vdso_lock);
+		slot = get_locked_pte(vma->vm_mm, vmf->address, &ptl);
+		ret = -ENOMEM;
+		if (slot) {
+			pte_t pte = ptep_get(slot);
+
+			pte_unmap_unlock(slot, ptl);
+			if (pte_none(pte))
+				ret = nacre_adopt_vdso_text(vma);
+			else
+				ret = pte_special(pte) && pte_exec(pte) &&
+				      pte_user(pte) && (pte_val(pte) & _PAGE_READ) &&
+				      !pte_write(pte) ? 0 : -EACCES;
+		}
+		mutex_unlock(&vma->vm_mm->context.nacre_vdso_lock);
 		if (ret) {
 			printk(KERN_ERR "[NACRE][vdso-fault] return=SIGBUS pid=%d comm=%s mm=%px addr=%lx ret=%d flags=%lx\n",
 			       current->pid, current->comm, vma->vm_mm,

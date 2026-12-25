@@ -12,6 +12,8 @@
 #define NACRE_SW_SHADOW_UPDATE 0x65
 #define NACRE_SW_SHADOW_FORK_VA 0x66
 unsigned long nacre_shadow_update(struct mm_struct *mm, unsigned long addr, unsigned long value);
+void nacre_shadow_replace(struct mm_struct *mm, unsigned long addr,
+			  unsigned long old, unsigned long value);
 void nacre_shadow_fork(struct mm_struct *src, struct mm_struct *dst, unsigned long addr, unsigned long value);
 #endif
 
@@ -59,12 +61,12 @@ static __always_inline bool nacre_ptp_contains(const void *ptr)
 #ifdef CONFIG_NACRE_SW_BASELINE
 	return false;
 #else
-	unsigned long addr;
+	unsigned long addr, base = smp_load_acquire(&nacre_ptp_pool_base);
 
-	if (likely(!nacre_ptp_pool_base))
+	if (likely(!base))
 		return false;
 	addr = __pa(ptr);
-	return unlikely(addr >= nacre_ptp_pool_base && addr < nacre_ptp_pool_end);
+	return unlikely(addr >= base && addr < READ_ONCE(nacre_ptp_pool_end));
 #endif
 }
 struct ptdesc *nacre_ptp_alloc(struct mm_struct *mm, unsigned int level);

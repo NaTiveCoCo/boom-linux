@@ -2,6 +2,8 @@
 /* Linux owns inode/folio lifetime; the Monitor owns contents and protection. */
 #include <linux/nacre_shmem.h>
 #include <linux/net.h>
+#include <linux/pagemap.h>
+#include <linux/pagevec.h>
 #include <linux/tty.h>
 #include <linux/shmem_fs.h>
 #include <linux/slab.h>
@@ -126,8 +128,9 @@ int nacre_shmem_mmap(struct file *file, struct vm_area_struct *vma)
             rc = -ENOMEM;
             goto out;
         }
-        o->handle = r.value;
+        BUG_ON(!r.value);
         mapping_set_unevictable(inode->i_mapping);
+        WRITE_ONCE(o->handle, r.value);
     }
     vma->vm_ops = &protected_ops;
     vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
@@ -154,7 +157,11 @@ static vm_fault_t protected_fault(struct vm_fault *vmf)
     mutex_unlock(&objects_lock);
     rc = shmem_nacre_get_folio(vmf, &folio);
     if (rc) goto out;
-    BUG_ON(!folio || folio_test_large(folio));
+    /* shmem_get_folio_gfp pins and locks the indexed folio. Keep it
+     * locked through first protection and the native PTE installation.
+     */
+    BUG_ON(!folio || !folio_test_locked(folio) || folio_test_large(folio) ||
+           folio_mapping(folio) != inode->i_mapping || folio->index != vmf->pgoff);
     if (!PageNacre(&folio->page)) {
         r = call(SHARED_PAGE, __pa(vmf->vma->vm_mm->pgd), o->handle,
                  vmf->pgoff, page_to_phys(&folio->page));
@@ -181,6 +188,7 @@ static const struct vm_operations_struct protected_ops = {
 void nacre_shmem_map(struct vm_fault *vmf, unsigned long value)
 {
     struct nacre_shmem *o = SHMEM_I(file_inode(vmf->vma->vm_file))->nacre;
+    BUG_ON(!folio_test_locked(page_folio(vmf->page)));
 #ifdef CONFIG_NACRE_SW_BASELINE
     unsigned long nacre_val = pte_val(pte_mknacre(__pte(value)));
     struct sbiret r;
@@ -200,15 +208,27 @@ void nacre_shmem_map(struct vm_fault *vmf, unsigned long value)
 /* M already scrubbed and fenced the object hold before Linux releases PFNs. */
 static void release_object_pages(struct nacre_shmem *o)
 {
-    struct folio *folio;
-    pgoff_t index;
-    xa_for_each(&o->inode->i_mapping->i_pages, index, folio) {
-        BUG_ON(xa_is_value(folio) || folio_test_large(folio));
-        if (PageNacre(&folio->page)) {
-            BUG_ON(folio_mapped(folio));
-            ClearPageNacre(&folio->page);
-            put_page(&folio->page);
+    struct address_space *mapping = o->inode->i_mapping;
+    struct folio_batch batch;
+    pgoff_t index = 0;
+
+    lockdep_assert_held(&objects_lock);
+    /* Pin under the page-cache xarray protocol before sleeping on a folio. */
+    folio_batch_init(&batch);
+    while (filemap_get_folios(mapping, &index, ULONG_MAX, &batch)) {
+        struct folio *folio;
+
+        while ((folio = folio_batch_next(&batch))) {
+            folio_lock(folio);
+            BUG_ON(folio_mapping(folio) != mapping || folio_test_large(folio));
+            if (PageNacre(&folio->page)) {
+                BUG_ON(folio_mapped(folio));
+                ClearPageNacre(&folio->page);
+                folio_put(folio);
+            }
+            folio_unlock(folio);
         }
+        folio_batch_release(&batch);
     }
     shmem_truncate_range(o->inode, 0, -1);
 }

@@ -221,11 +221,9 @@ static int nacre_private_data_fault_in_writeable(unsigned long user_va,
 	unsigned long status;
 	size_t left;
 
-	if (pagefault_disabled() || in_atomic())
+	if (pagefault_disabled() || in_atomic() || irqs_disabled())
 		return -EFAULT;
-	status = csr_read(CSR_STATUS);
-	if (status & SR_SUM)
-		csr_clear(CSR_STATUS, SR_SUM);
+	status = csr_read_clear(CSR_STATUS, SR_SUM);
 
 	left = fault_in_safe_writeable((const char __user *)user_va, bytes);
 
@@ -238,13 +236,13 @@ static int nacre_private_data_fault_in_writeable(unsigned long user_va,
 static int nacre_private_data_fault_in_readable(unsigned long user_va,
 					       unsigned long bytes)
 {
-	unsigned long start = user_va;
+	unsigned long start = user_va, status;
 	unsigned long end;
 	struct mm_struct *mm = current->mm;
 	bool unlocked = false;
 	int ret = 0;
 
-	if (!mm || pagefault_disabled() || in_atomic())
+	if (!mm || pagefault_disabled() || in_atomic() || irqs_disabled())
 		return -EFAULT;
 	if (!bytes)
 		return 0;
@@ -253,6 +251,7 @@ static int nacre_private_data_fault_in_readable(unsigned long user_va,
 	if (end < start)
 		return -EFAULT;
 
+	status = csr_read_clear(CSR_STATUS, SR_SUM);
 	mmap_read_lock(mm);
 	do {
 		ret = fixup_user_fault(mm, start, 0, &unlocked);
@@ -261,6 +260,8 @@ static int nacre_private_data_fault_in_readable(unsigned long user_va,
 		start = (start + PAGE_SIZE) & PAGE_MASK;
 	} while (start != end);
 	mmap_read_unlock(mm);
+	if (status & SR_SUM)
+		csr_set(CSR_STATUS, SR_SUM);
 
 	return ret;
 }

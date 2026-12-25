@@ -377,6 +377,9 @@ int futex_requeue(u32 __user *uaddr1, unsigned int flags1,
 	struct futex_hash_bucket *hb1, *hb2;
 	struct futex_q *this, *next;
 	DEFINE_WAKE_Q(wake_q);
+#ifdef NACRE
+	bool retried = false;
+#endif
 
 	if (nr_wake < 0 || nr_requeue < 0)
 		return -EINVAL;
@@ -459,6 +462,15 @@ retry_private:
 			/* Reuse the authorized single-word comparison under both native locks. */
 			BUG_ON(requeue_pi);
 			ret = nacre_futex_compare(uaddr1, *cmpval);
+			if (ret == -EFAULT && !retried) {
+				double_unlock_hb(hb1, hb2);
+				futex_hb_waiters_dec(hb2);
+				ret = nacre_futex_fault_in(uaddr1);
+				if (ret)
+					return ret;
+				retried = true;
+				goto retry;
+			}
 			if (ret)
 				goto out_unlock;
 		} else

@@ -1916,7 +1916,7 @@ static int nacre_zap_private_batch(struct mmu_gather *tlb,
 			break;
 		page = nacre_private_leaf_page(tlb->mm, vma,
 				addr + offset * PAGE_SIZE, value, NULL);
-		BUG_ON(!page);
+		BUG_ON(!page || !PageNacre(page));
 		folio = page_folio(page);
 		if (folio_test_large(folio) || !should_zap_folio(details, folio))
 			break;
@@ -3840,10 +3840,7 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 				nacre_private_claim(mm, vmf->address, vmf->pte, pte_val(entry),
 						    page_to_phys(vmf->page), NACRE_LEAF_COPY);
 			}
-			/*
-			 * M has completed the full local invalidation. Preserve the
-			 * native Linux translation-accounting hook on this single hart.
-			 */
+			/* Preserve native TLB accounting after the monitor commit. */
 			flush_tlb_page(vma, vmf->address);
 			kmsan_copy_page_meta(&new_folio->page, vmf->page);
 		} else {
@@ -5502,7 +5499,7 @@ vm_fault_t do_set_pmd(struct vm_fault *vmf, struct page *page)
  */
 static int __set_pte_range(struct vm_fault *vmf, struct folio *folio,
 		struct page *page, unsigned int nr, unsigned long addr,
-		struct folio **nacre_import_folio, bool *nacre_imported)
+		struct folio **nacre_import_folio)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	bool write = vmf->flags & FAULT_FLAG_WRITE;
@@ -5535,8 +5532,6 @@ static int __set_pte_range(struct vm_fault *vmf, struct folio *folio,
 			pte_val(pfn_pte(folio_pfn(private_folio),
 					__pgprot(pte_val(entry) & 0xff))),
 			page_to_phys(page), 2);
-		if (nacre_imported)
-			*nacre_imported = true;
 		update_mmu_cache_range(vmf, vma, addr, vmf->pte, nr);
 		return MM_ANONPAGES;
 	}
@@ -5574,7 +5569,7 @@ static int __set_pte_range(struct vm_fault *vmf, struct folio *folio,
 void set_pte_range(struct vm_fault *vmf, struct folio *folio,
 		struct page *page, unsigned int nr, unsigned long addr)
 {
-	__set_pte_range(vmf, folio, page, nr, addr, NULL, NULL);
+	__set_pte_range(vmf, folio, page, nr, addr, NULL);
 }
 
 static bool vmf_pte_changed(struct vm_fault *vmf)
@@ -5585,31 +5580,15 @@ static bool vmf_pte_changed(struct vm_fault *vmf)
 	return !pte_none(ptep_get(vmf->pte));
 }
 
-/**
- * finish_fault - finish page fault once we have prepared the page to fault
- *
- * @vmf: structure describing the fault
- *
- * This function handles all that is needed to finish a page fault once the
- * page to fault in is prepared. It handles locking of PTEs, inserts PTE for
- * given page, adds reverse page mapping, handles memcg charges and LRU
- * addition.
- *
- * The function expects the page to be locked and on success it consumes a
- * reference of a page being mapped (for the PTE which maps it).
- *
- * Return: %0 on success, %VM_FAULT_ code in case of error.
- */
-vm_fault_t finish_fault(struct vm_fault *vmf)
+static vm_fault_t __finish_fault(struct vm_fault *vmf,
+				 struct folio **nacre_import_folio)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	struct page *page;
 	struct folio *folio;
-	struct folio *nacre_import_folio = NULL;
 	vm_fault_t ret;
 	bool is_cow = (vmf->flags & FAULT_FLAG_WRITE) &&
 		      !(vma->vm_flags & VM_SHARED);
-	bool nacre_imported = false;
 	int type, nr_pages;
 	unsigned long addr = vmf->address;
 
@@ -5630,7 +5609,7 @@ vm_fault_t finish_fault(struct vm_fault *vmf)
 	}
 
 	if (pmd_none(*vmf->pmd)) {
-		if (PageTransCompound(page)) {
+		if (PageTransCompound(page) && !nacre_mm_private(vma->vm_mm)) {
 			ret = do_set_pmd(vmf, page);
 			if (ret != VM_FAULT_FALLBACK)
 				return ret;
@@ -5675,24 +5654,10 @@ vm_fault_t finish_fault(struct vm_fault *vmf)
 		}
 	}
 
-	if (unlikely(nacre_should_import_file_leaf(vma, addr, is_cow,
-						  nr_pages))) {
-		ret = vmf_anon_prepare(vmf);
-		if (ret)
-			return ret;
-		nacre_import_folio = folio_prealloc(vma->vm_mm, vma, addr,
-						   false);
-		if (!nacre_import_folio)
-			return VM_FAULT_OOM;
-	}
-
 	vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd,
 				       addr, &vmf->ptl);
-	if (!vmf->pte) {
-		if (nacre_import_folio)
-			folio_put(nacre_import_folio);
+	if (!vmf->pte)
 		return VM_FAULT_NOPAGE;
-	}
 
 	/* Re-check under ptl */
 	if (nr_pages == 1 && unlikely(vmf_pte_changed(vmf))) {
@@ -5707,17 +5672,33 @@ vm_fault_t finish_fault(struct vm_fault *vmf)
 
 	folio_ref_add(folio, nr_pages - 1);
 	type = __set_pte_range(vmf, folio, page, nr_pages, addr,
-			       &nacre_import_folio, &nacre_imported);
+			       nacre_import_folio);
 	add_mm_counter(vma->vm_mm, type, nr_pages);
-	if (unlikely(nacre_imported))
-		put_page(page);
 	ret = 0;
 
 unlock:
 	pte_unmap_unlock(vmf->pte, vmf->ptl);
-	if (nacre_import_folio)
-		folio_put(nacre_import_folio);
 	return ret;
+}
+
+/**
+ * finish_fault - finish page fault once we have prepared the page to fault
+ *
+ * @vmf: structure describing the fault
+ *
+ * This function handles all that is needed to finish a page fault once the
+ * page to fault in is prepared. It handles locking of PTEs, inserts PTE for
+ * given page, adds reverse page mapping, handles memcg charges and LRU
+ * addition.
+ *
+ * The function expects the page to be locked and on success it consumes a
+ * reference of a page being mapped (for the PTE which maps it).
+ *
+ * Return: %0 on success, %VM_FAULT_ code in case of error.
+ */
+vm_fault_t finish_fault(struct vm_fault *vmf)
+{
+	return __finish_fault(vmf, NULL);
 }
 
 static unsigned long fault_around_pages __read_mostly =
@@ -5833,7 +5814,8 @@ static inline bool should_fault_around(struct vm_fault *vmf)
 static vm_fault_t do_read_fault(struct vm_fault *vmf)
 {
 	vm_fault_t ret = 0;
-	struct folio *folio;
+	struct folio *folio, *dst = NULL;
+	bool import;
 
 	/*
 	 * Let's call ->map_pages() first and use ->fault() as fallback
@@ -5850,15 +5832,32 @@ static vm_fault_t do_read_fault(struct vm_fault *vmf)
 	if (ret)
 		return ret;
 
+	/* Allocate before taking the source folio lock. A competing fault
+	 * may have installed its PTE by the time we acquire the PTL.
+	 */
+	import = nacre_should_import_file_leaf(vmf->vma, vmf->address, false, 1);
+	if (unlikely(import)) {
+		ret = vmf_anon_prepare(vmf);
+		if (ret)
+			return ret;
+		dst = folio_prealloc(vmf->vma->vm_mm, vmf->vma, vmf->address, false);
+		if (!dst)
+			return VM_FAULT_OOM;
+	}
+
 	ret = __do_fault(vmf);
 	if (unlikely(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY)))
-		return ret;
+		goto out;
 
-	ret |= finish_fault(vmf);
+	ret |= __finish_fault(vmf, &dst);
 	folio = page_folio(vmf->page);
 	folio_unlock(folio);
-	if (unlikely(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY)))
+	/* An import consumes the destination reference, never the source. */
+	if (import || unlikely(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY)))
 		folio_put(folio);
+out:
+	if (dst)
+		folio_put(dst);
 	return ret;
 }
 

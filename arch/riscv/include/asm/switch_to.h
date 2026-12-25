@@ -14,15 +14,15 @@
 #include <asm/processor.h>
 #include <asm/ptrace.h>
 #include <asm/csr.h>
-#ifdef NACRE
+/* M-Bitmap restores the task on the returning hart at the M-mode gate.
+ * A lazy borrower only switches SATP and has no enclave task to activate.
+ */
+#if defined(NACRE) && !defined(CONFIG_NACRE_SW_BASELINE)
 #include <asm/nacre_registration.h>
-#ifndef CONFIG_NACRE_SW_BASELINE
-/* prepare_task_switch runs before switch_mm_irqs_off changes the SATP root. */
 #define prepare_arch_switch(next) do { \
     if (unlikely(current->thread.nacre_grant_active)) \
         nacre_grant_switch(NACRE_GRANT_SAVE); \
 } while (0)
-#endif
 #endif
 
 #ifdef CONFIG_FPU

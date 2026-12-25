@@ -2,6 +2,7 @@
 #include <linux/binfmts.h>
 #include <linux/entry-common.h>
 #include <linux/mm.h>
+#include <linux/once.h>
 #include <linux/irqflags.h>
 #include <linux/ptrace.h>
 #include <linux/sched/signal.h>
@@ -115,6 +116,14 @@ void nacre_exec_cancel(void)
 	current->thread.nacre_flag = NACRE_IDLE;
 }
 
+#ifdef CONFIG_NACRE_SW_BASELINE
+static void nacre_register_linux_gate(void)
+{
+	BUG_ON(sbi_ecall(NACRE_SBI_REGISTER_EXT, NACRE_SW_SET_LINUX_GATE,
+			 (unsigned long)nacre_gate_entry, 0, 0, 0, 0, 0).error);
+}
+#endif
+
 /* Called by exec after the binary handler has committed mm and start_thread(). */
 int nacre_exec_prepare(struct linux_binprm *bprm)
 {
@@ -152,17 +161,8 @@ int nacre_exec_prepare(struct linux_binprm *bprm)
 	/* PREPARE seals the initial context and the fixed public buffer. */
 	local_irq_save(flags);
 #ifdef CONFIG_NACRE_SW_BASELINE
-	{
-		static bool gate_registered;
-
-		if (!gate_registered) {
-			BUG_ON(sbi_ecall(NACRE_SBI_REGISTER_EXT,
-					 NACRE_SW_SET_LINUX_GATE,
-					 (unsigned long)nacre_gate_entry,
-					 0, 0, 0, 0, 0).error);
-			gate_registered = true;
-		}
-	}
+	/* Concurrent first execs must finish installing the gate before PREPARE. */
+	DO_ONCE(nacre_register_linux_gate);
 #endif
 	sbi_ret = sbi_ecall(NACRE_SBI_REGISTER_EXT, NACRE_SBI_PREPARE,
 			    0, 0, 0, 0, 0, 0);
@@ -217,12 +217,14 @@ void nacre_user_return_prepare(struct pt_regs *regs)
     }
 }
 
+#ifndef CONFIG_NACRE_SW_BASELINE
 /* The caller runs with scheduler IRQs disabled and the task's own SATP. */
 void nacre_grant_switch(unsigned long fid)
 {
     BUG_ON(sbi_ecall(NACRE_SBI_REGISTER_EXT, fid, task_pid_vnr(current),
                      0, 0, 0, 0, 0).error);
 }
+#endif
 
 /* Cancel private execution before either task exit or exec switches away. */
 static bool nacre_cancel(void)
@@ -236,14 +238,21 @@ static bool nacre_cancel(void)
 	BUG_ON(!current->mm || !current->mm->context.nacre_prepared ||
 	       !current->thread.nacre_cid);
 	local_irq_save(flags);
+#ifndef CONFIG_NACRE_SW_BASELINE
     current->thread.nacre_grant_active = 0;
-    if (current->thread.nacre_flag == NACRE_HANDOFF ||
-        current->thread.nacre_flag == NACRE_FORK_CHILD) nacre_activate();
-	if (current->thread.nacre_flag == NACRE_HANDOFF || current->thread.nacre_flag == NACRE_FORK_CHILD)
+#endif
+	/* Publish the task on this hart before unregistering it. An initial
+	 * PREPARE has no Agent continuation to unregister yet.
+	 */
+	if (current->thread.nacre_flag != NACRE_PREPARED) {
+		nacre_activate();
 		nacre_unregister_asm(current->thread.nacre_cid, current->pid,
 				     current_pt_regs());
-	BUG_ON(sbi_ecall(NACRE_SBI_REGISTER_EXT, 22, task_pid_vnr(current), 0, 0, 0, 0, 0).error);
-    nacre_signal_release();
+	}
+	/* RELEASE and DETACH must use the same namespace TID as admission. */
+	BUG_ON(sbi_ecall(NACRE_SBI_REGISTER_EXT, NACRE_SERVICE_RELEASE,
+			 task_pid_vnr(current), 0, 0, 0, 0, 0).error);
+	nacre_signal_release();
 	current->thread.nacre_cid = 0;
 	current->thread.nacre_entry = 0;
 	current->thread.nacre_flag = NACRE_IDLE;

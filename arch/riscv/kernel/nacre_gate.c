@@ -129,15 +129,19 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
                                           unsigned long count)
 {
 	instrumentation_begin();
-	BUG_ON(current->thread.nacre_flag != NACRE_HANDOFF ||
+	BUG_ON(!irqs_disabled() || current->thread.nacre_flag != NACRE_HANDOFF ||
 	       current->thread.nacre_cid != cid || current->pid != pid ||
 	       regs != current_pt_regs());
     /* The gate saved AU's public FS before disabling FP in S. */
     struct pt_regs *gate_frame = regs - 1;
+#ifdef CONFIG_NACRE_SW_BASELINE
+    BUG_ON(gate_frame->a7 != 1);
+#else
     bool grant = gate_frame->a7 & NACRE_SERVICE_GRANT_BIT;
     BUG_ON((gate_frame->a7 & ~NACRE_SERVICE_GRANT_BIT) != 1);
     /* The trusted AS ingress retains its existing service selector. */
     gate_frame->a7 = 1;
+#endif
     unsigned long fs = gate_frame->status & SR_FS;
     /* AS exports only scalars; all accesses to Linux's frame execute in S. */
     /* Perf/ptrace can read every public slot, even on ordinary syscalls.
@@ -484,6 +488,7 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
         regs->cause = kind;
         regs->badaddr = value;
         fallthrough;
+    case CAUSE_IRQ_FLAG | IRQ_S_SOFT:
     case CAUSE_IRQ_FLAG | IRQ_S_TIMER:
     case CAUSE_IRQ_FLAG | IRQ_S_EXT:
         regs->a0 = regs->orig_a0 = regs->a1 = regs->a2 = 0;
@@ -500,19 +505,24 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
     /* AS renews the private-word authorization for a futex restart block. */
     handoff |= kind == __NR_restart_syscall && value;
     instrumentation_begin();
+    /* Consume the incoming hart's mailbox before Linux can schedule. */
+    preempt_disable();
 #ifdef CONFIG_NACRE_M_TRAP
     nacre_m_gate_switch();
 #endif
     if (handoff) {
         struct sbiret ret = sbi_ecall(NACRE_SBI_REGISTER_EXT, 20, task_pid_vnr(current), 0, 0, 0, 0, 0);
         if (ret.error) {
+            preempt_enable_no_resched();
             pr_err("NACRE service BEGIN rejected kind=%lu error=%ld\n", kind, ret.error);
             syscall_enter_from_user_mode(regs, -1);
             do_group_exit(SIGKILL);
         }
     }
+    preempt_enable_no_resched();
     instrumentation_end();
     switch (regs->cause) {
+	case CAUSE_IRQ_FLAG | IRQ_S_SOFT:
 	case CAUSE_IRQ_FLAG | IRQ_S_TIMER:
 	case CAUSE_IRQ_FLAG | IRQ_S_EXT:
 		/* Dispatch the interrupt before irqentry_exit. */
@@ -537,10 +547,14 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
             syscall_exit_to_user_mode(regs);
         }
         else {
+#ifndef CONFIG_NACRE_SW_BASELINE
             BUG_ON(current->thread.nacre_grant_active);
             if (grant) current->thread.nacre_grant_active = 1;
+#endif
             do_trap_ecall_u(regs);
+#ifndef CONFIG_NACRE_SW_BASELINE
             current->thread.nacre_grant_active = 0;
+#endif
             nacre_signal_restart(regs);
         }
 		break;
@@ -555,18 +569,27 @@ asmlinkage void noinstr nacre_gate_dispatch(unsigned long cid, unsigned long pid
 		instrumentation_end();
     }
     instrumentation_begin();
+    /* Native exit may have migrated. END publishes the completed request
+     * on the returning hart. Other returns must reactivate the task here.
+     */
+    BUG_ON(!irqs_disabled());
+    preempt_disable();
     if (handoff) {
         struct sbiret ret = sbi_ecall(NACRE_SBI_REGISTER_EXT, 21, regs->a0, task_pid_vnr(current), 0, 0, 0, 0);
         if (ret.error) {
+            preempt_enable_no_resched();
             pr_err("NACRE service END rejected kind=%lu error=%ld\n", kind, ret.error);
             syscall_enter_from_user_mode(regs, -1);
             do_group_exit(SIGKILL);
         }
+    } else {
+        nacre_activate();
     }
 #ifdef CONFIG_NACRE_M_TRAP
     nacre_m_gate_switch();
 #endif
-    /* Ordinary returns restore AS-owned task metadata; END publishes M updates. */
+    /* IRQs stay masked through NACRE_SW_ENTER_ENCLAVE in nacre_gate_return. */
+    preempt_enable_no_resched();
     instrumentation_end();
 }
 

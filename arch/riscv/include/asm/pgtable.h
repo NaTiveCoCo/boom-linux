@@ -617,11 +617,8 @@ static inline void set_ptes(struct mm_struct *mm, unsigned long addr,
 #ifdef CONFIG_NACRE_SW_BASELINE
 		if (nacre_mm_managed(mm) && !pte_none(READ_ONCE(*ptep))) {
 			pte_t old = READ_ONCE(*ptep);
-			unsigned long retired;
 			__set_pte_at(mm, addr, ptep, pteval);
-			retired = nacre_shadow_update(mm, addr, pte_val(pteval));
-			if (pte_nacre(old))
-				nacre_private_released(pte_val(old), retired);
+			nacre_shadow_replace(mm, addr, pte_val(old), pte_val(pteval));
 		} else
 #endif
 			__set_pte_at(mm, addr, ptep, pteval);
@@ -640,11 +637,8 @@ static inline void pte_clear(struct mm_struct *mm,
 #ifdef CONFIG_NACRE_SW_BASELINE
 	if (nacre_mm_managed(mm) && !pte_none(READ_ONCE(*ptep))) {
 		pte_t old = READ_ONCE(*ptep);
-		unsigned long retired;
 		__set_pte_at(mm, addr, ptep, __pte(0));
-		retired = nacre_shadow_update(mm, addr, 0);
-		if (pte_nacre(old))
-			nacre_private_released(pte_val(old), retired);
+		nacre_shadow_replace(mm, addr, pte_val(old), 0);
 		return;
 	}
 #endif
@@ -669,11 +663,8 @@ static inline pte_t ptep_get_and_clear(struct mm_struct *mm,
 	else
 		pte = __pte(atomic_long_xchg((atomic_long_t *)ptep, 0));
 #ifdef CONFIG_NACRE_SW_BASELINE
-	if (nacre_mm_managed(mm) && !pte_none(pte)) {
-		unsigned long retired = nacre_shadow_update(mm, address, 0);
-		if (pte_nacre(pte))
-			nacre_private_released(pte_val(pte), retired);
-	}
+	if (nacre_mm_managed(mm) && !pte_none(pte))
+		nacre_shadow_replace(mm, address, pte_val(pte), 0);
 #endif
 	page_table_check_pte_clear(mm, pte);
 

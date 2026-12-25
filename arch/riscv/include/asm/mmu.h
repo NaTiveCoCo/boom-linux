@@ -8,6 +8,7 @@
 #define _ASM_RISCV_MMU_H
 
 #ifndef __ASSEMBLY__
+#include <linux/mutex.h>
 
 typedef struct {
 #ifndef CONFIG_MMU
@@ -22,6 +23,7 @@ typedef struct {
 	unsigned long nacre_prepared;
 	/* Private takeover has started; also survives partial exec failure. */
 	unsigned long nacre_private;
+	struct mutex nacre_vdso_lock;
 #ifdef CONFIG_SMP
 	/* A local icache flush is needed before user execution can resume. */
 	cpumask_t icache_stale_mask;
